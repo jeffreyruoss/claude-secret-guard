@@ -179,7 +179,8 @@ test('URL passwords that are placeholders or too short are left alone', () => {
 test('when gitleaks fails, built-in patterns still run and a warning says so', () => {
   const f = fakeSecrets().find((x) => x.name === 'github-pat');
   const r = redact(f.ctx(f.value), { gitleaks: '/usr/bin/false' });
-  assert.match(r.warning, /gitleaks exited with status 1; scanned with built-in patterns only/);
+  // `false` exits without reading stdin, so the write can lose the race and fail with EPIPE.
+  assert.match(r.warning, /gitleaks (exited with status 1|could not run \(EPIPE\)); scanned with built-in patterns only/);
   assert.ok(!r.text.includes(f.value));
 });
 
