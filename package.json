@@ -1,0 +1,14 @@
+{
+  "name": "claude-secret-guard",
+  "version": "0.1.0",
+  "description": "Claude Code hooks that keep secrets out of what Claude sees and sends",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "bench": "node bench/latency.mjs && node bench/coverage.mjs",
+    "e2e": "bash e2e/run.sh"
+  }
+}

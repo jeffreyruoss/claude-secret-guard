@@ -1,0 +1,40 @@
+// Every built-in pattern must stay linear on hostile input. Each case is 200 KB built to
+// make a backtracking regex engine try hard: long runs that almost match.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { builtinSpans } from '../src/detect.mjs';
+
+const N = 200_000;
+const fill = (unit) => unit.repeat(Math.ceil(N / unit.length)).slice(0, N);
+
+const CASES = {
+  'letters': fill('a'),
+  'digits': fill('1'),
+  'digits and spaces': fill('1 '),
+  'digits and dashes': fill('4-'),
+  'dashes': fill('-'),
+  'aws prefix runs': fill('AKIA'),
+  'github prefix runs': fill('ghp_'),
+  'anthropic prefix': 'sk-ant-api03-' + fill('a'),
+  'openai prefix': 'sk-proj-' + fill('a'),
+  'openai legacy near miss': fill('sk-' + 'a'.repeat(20) + 'T3BlbkFJ'),
+  'stripe near miss': fill('sk_live_'),
+  'slack runs': fill('xoxb-'),
+  'slack webhook path': 'https://hooks.slack.com/services/' + fill('/'),
+  'url with no @': 'postgres://' + fill('u:'),
+  'url colons': fill('a://b:'),
+  'pem headers with no body': fill('-----BEGIN RSA PRIVATE KEY-----'),
+  'pem body with no end': '-----BEGIN PRIVATE KEY-----\n' + fill('QUJD\n'),
+  'pem near-miss header': fill('-----BEGIN ' + 'A '.repeat(30)),
+  'ssn-ish': fill('123-45-'),
+  'google prefix': fill('AIza'),
+};
+
+for (const [name, text] of Object.entries(CASES)) {
+  test(`linear time: ${name}`, () => {
+    const t = performance.now();
+    builtinSpans(text);
+    const ms = performance.now() - t;
+    assert.ok(ms < 500, `${name} took ${ms.toFixed(0)} ms on ${text.length} chars`);
+  });
+}

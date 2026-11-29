@@ -1,0 +1,20 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 18 }   # oldest supported Node, built-in patterns only
+          - { os: macos-latest, node: 24 }    # with gitleaks from Homebrew
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - if: runner.os == 'macOS'
+        run: brew install gitleaks
+      - run: npm test

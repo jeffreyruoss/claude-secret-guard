@@ -1,0 +1,284 @@
+// Find secrets in text and replace them with typed placeholders.
+//
+// Two detectors:
+//   1. Built-in patterns (always on): a short list of high-confidence token formats,
+//      private key blocks, and structured personal data (SSNs, Luhn-checked card numbers).
+//   2. gitleaks (when installed): ~200 maintained rules for other providers.
+//
+// Secret values never leave this module except as the redacted text. Nothing here
+// logs, prints or stores a value.
+//
+// ReDoS: every pattern below has bounded quantifiers and no nested ambiguous
+// repetition, and test/redos.test.mjs times each one on adversarial input.
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+// Built with a template so this file never contains a literal placeholder.
+export const placeholder = (type) => `[REDACTED:${type}]`;
+export const PLACEHOLDER_RE = /\[REDACTED:[a-z0-9-]{1,60}\]/g;
+
+export function countPlaceholders(text) {
+  return typeof text === 'string' ? (text.match(PLACEHOLDER_RE) || []).length : 0;
+}
+
+// Well-known test card numbers from payment provider docs. Redacting them only gets in
+// the way of payments development.
+const TEST_CARDS = new Set([
+  '4242424242424242', '4000056655665556', '4111111111111111', '4012888888881881',
+  '4000000000000002', '4000000000009995', '4000000000000077', '4000002500003155',
+  '5555555555554444', '5200828282828210', '5105105105105100', '2223003122003222',
+  '378282246310005', '371449635398431', '6011111111111117', '6011000990139424',
+  '3056930009020004', '36227206271667', '3566002020360505', '6200000000000005',
+]);
+
+export function luhn(digits) {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
+    if (i % 2) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+
+const CARD_WORDS = /card|\bcc|\bpan\b|visa|amex|master|discover|credit|debit|payment/i;
+
+// Issuer prefix, length and Luhn. A bare digit run (no spaces or dashes) also needs a
+// card word just before it, because random seeds and IDs of the same length are common.
+function looksLikeCard(value, text, index) {
+  if (!/[ -]/.test(value) && !CARD_WORDS.test(text.slice(Math.max(0, index - 40), index))) return false;
+  const d = value.replace(/[ -]/g, '');
+  if (/^(\d)\1+$/.test(d) || TEST_CARDS.has(d)) return false;
+  const n = d.length;
+  // 17- to 19-digit cards exist but are rare, and long numeric IDs are common in tool
+  // output, so those lengths are left out.
+  const ok =
+    (/^4/.test(d) && (n === 13 || n === 16)) ||                                   // Visa
+    (/^(5[1-5]|2(2[2-9]|[3-6]\d|7[01]|720))/.test(d) && n === 16) ||              // Mastercard
+    (/^3[47]/.test(d) && n === 15) ||                                              // Amex
+    (/^(6011|65|64[4-9])/.test(d) && n === 16) ||                                  // Discover
+    (/^35(2[89]|[3-8]\d)/.test(d) && n === 16) ||                                 // JCB
+    (/^3(0[0-5]|[689])/.test(d) && (n === 14 || n === 16));                       // Diners
+  return ok && luhn(d);
+}
+
+const RULES = [
+  { type: 'aws-access-key', re: /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b/g, skip: (v) => v.endsWith('EXAMPLE') },
+  {
+    type: 'aws-secret-key', group: 1,
+    re: /\baws_?secret_?access_?key["']?[^\S\n]{0,5}[:=][^\S\n]{0,5}["']?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])/gi,
+  },
+  { type: 'github-token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{80,255})\b/g },
+  { type: 'anthropic-api-key', re: /\bsk-ant-[a-z]{2,10}\d{0,4}-[A-Za-z0-9_-]{20,300}/g },
+  { type: 'openai-api-key', re: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,300}|\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b/g },
+  { type: 'stripe-key', re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,255}\b/g },
+  { type: 'slack-token', re: /\bxox[abposr]-[A-Za-z0-9-]{10,255}/g },
+  { type: 'slack-webhook', re: /https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]{20,200}/g },
+  { type: 'google-api-key', re: /\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g },
+  {
+    // Only the password part of scheme://user:password@host.
+    type: 'url-password',
+    re: /\b[a-zA-Z][a-zA-Z0-9+.-]{1,30}:\/\/[^\s:/@]{0,100}:([^\s/@]{1,200})@/g, group: 1,
+    skip: (v) => v.length < 6 || /["'\\]/.test(v) || /^(?:[$<{%*]|x+$|(?:password|passwd|secret|changeme|example)$)/i.test(v),
+  },
+  { type: 'ssn', re: /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g },
+  { type: 'card-number', re: /(?<![\w.-])(?:\d[ -]?){12,15}\d(?![\w-]|\.\d)/g, check: looksLikeCard },
+];
+
+const PEM_BEGIN = /-----BEGIN[ A-Z0-9]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
+// Body of a PEM block: base64, headers such as "Proc-Type: 4,ENCRYPTED", and the
+// literal "\n" escapes found when a key sits inside a JSON string.
+const PEM_BODY = /[A-Za-z0-9+/=\s\\:,.-]{0,16384}/y;
+const PEM_END = /-----END[ A-Z0-9]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
+
+function privateKeySpans(text, spans) {
+  let scanned = 0; // headers inside a body already scanned are skipped, keeping this linear
+  for (const m of text.matchAll(PEM_BEGIN)) {
+    if (m.index < scanned) continue;
+    PEM_BODY.lastIndex = m.index + m[0].length;
+    const body = PEM_BODY.exec(text)[0];
+    scanned = m.index + m[0].length + body.length;
+    // A header with no key material after it is code or docs that mention the format.
+    if ((body.match(/[A-Za-z0-9+/]/g) || []).length < 40) continue;
+    const endAt = body.indexOf('-----END');
+    let end = m.index + m[0].length + body.length;
+    if (endAt !== -1) {
+      const tail = PEM_END.exec(text.slice(m.index + m[0].length + endAt, m.index + m[0].length + endAt + 80));
+      end = m.index + m[0].length + endAt + (tail ? tail[0].length : 0);
+    }
+    spans.push({ start: m.index, end, type: 'private-key' });
+  }
+}
+
+/** Built-in detector. Returns [{ start, end, type }] over the text. */
+export function builtinSpans(text) {
+  const spans = [];
+  privateKeySpans(text, spans);
+  for (const r of RULES) {
+    for (const m of text.matchAll(r.re)) {
+      const value = r.group ? m[r.group] : m[0];
+      if (!value || (r.skip && r.skip(value)) || (r.check && !r.check(value, text, m.index))) continue;
+      const start = m.index + (r.group ? m[0].lastIndexOf(value) : 0);
+      spans.push({ start, end: start + value.length, type: r.type });
+    }
+  }
+  return spans;
+}
+
+// ---------------------------------------------------------------- gitleaks
+
+const GITLEAKS_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin'];
+let gitleaksPath;
+
+/** Path to the gitleaks binary, or null. Looks in PATH and the usual Homebrew folders,
+ *  because hooks started from a GUI app can get a short PATH. */
+export function findGitleaks(extraDirs = GITLEAKS_DIRS, envPath = process.env.PATH) {
+  const cache = extraDirs === GITLEAKS_DIRS && envPath === process.env.PATH;
+  if (cache && gitleaksPath !== undefined) return gitleaksPath;
+  const dirs = [...(envPath || '').split(path.delimiter), ...extraDirs];
+  const name = process.platform === 'win32' ? 'gitleaks.exe' : 'gitleaks';
+  let found = null;
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const p = path.join(dir, name);
+    try { fs.accessSync(p, fs.constants.X_OK); found = p; break; } catch { /* next */ }
+  }
+  if (cache) gitleaksPath = found;
+  return found;
+}
+
+export class ScanError extends Error {}
+
+/** Run `gitleaks stdin` on the text. Returns its findings, or throws ScanError with a
+ *  message that never includes scanned content. */
+export function runGitleaks(text, { bin = findGitleaks(), timeoutMs = 3000 } = {}) {
+  const proc = spawnSync(bin, [
+    'stdin', '--no-banner', '--log-level', 'error',
+    '--report-format', 'json', '--report-path', '-', '--exit-code', '0',
+  ], {
+    input: text,
+    // A neutral folder, so a .gitleaks.toml or .gitleaksignore in the project being
+    // worked on can't switch rules off. GITLEAKS_CONFIG in the environment still works.
+    cwd: HERE,
+    timeout: timeoutMs,
+    maxBuffer: 64 * 1024 * 1024,
+    encoding: 'utf8',
+  });
+  if (proc.error) throw new ScanError(proc.error.code === 'ETIMEDOUT' ? 'gitleaks timed out' : `gitleaks could not run (${proc.error.code || 'error'})`);
+  if (proc.status !== 0) throw new ScanError(`gitleaks exited with status ${proc.status ?? proc.signal}`);
+  let report;
+  try { report = JSON.parse(proc.stdout || '[]'); } catch { throw new ScanError('gitleaks gave no JSON report'); }
+  if (!Array.isArray(report)) throw new ScanError('gitleaks gave an unexpected report');
+  return report.map((f) => ({
+    type: String(f.RuleID || 'secret').toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 60),
+    secret: typeof f.Secret === 'string' ? f.Secret : '',
+    startLine: f.StartLine, endLine: f.EndLine,
+  }));
+}
+
+// ---------------------------------------------------------------- redaction
+
+const MIN_SECRET = 6;          // shorter gitleaks values would blank out ordinary words
+const B64_TOKEN = /[A-Za-z0-9+/=_-]{16,}/g;
+
+function allIndexes(haystack, needle) {
+  const out = [];
+  for (let i = haystack.indexOf(needle); i !== -1; i = haystack.indexOf(needle, i + needle.length)) out.push(i);
+  return out;
+}
+
+/** Spans for gitleaks findings, mapped back onto the original strings. */
+function gitleaksSpans(strings, spansPer, opts) {
+  const joined = strings.join('\n');
+  const findings = runGitleaks(joined, opts);
+  if (!findings.length) return;
+  // First line (1-based) of each string within the joined text.
+  const firstLine = [];
+  let line = 1;
+  for (const s of strings) { firstLine.push(line); line += (s.match(/\n/g) || []).length + 1; }
+  for (const f of findings) {
+    let located = false;
+    if (f.secret.length >= MIN_SECRET) {
+      strings.forEach((s, i) => {
+        for (const at of allIndexes(s, f.secret)) {
+          spansPer[i].push({ start: at, end: at + f.secret.length, type: f.type });
+          located = true;
+        }
+      });
+    }
+    if (located || !Number.isInteger(f.startLine)) continue;
+    // The value isn't in the text as written: gitleaks found it after decoding (base64,
+    // hex, percent-encoding). Redact the long encoded tokens on those lines, or the
+    // whole line if there are none.
+    const i = firstLine.findLastIndex((l) => l <= f.startLine);
+    if (i === -1) continue;
+    const lines = strings[i].split('\n');
+    let offset = 0;
+    for (let ln = 0; ln < lines.length; ln++) {
+      const abs = firstLine[i] + ln;
+      if (abs >= f.startLine && abs <= (f.endLine || f.startLine)) {
+        const before = spansPer[i].length;
+        for (const m of lines[ln].matchAll(B64_TOKEN)) {
+          spansPer[i].push({ start: offset + m.index, end: offset + m.index + m[0].length, type: f.type });
+        }
+        if (spansPer[i].length === before && lines[ln].length) {
+          spansPer[i].push({ start: offset, end: offset + lines[ln].length, type: f.type });
+        }
+      }
+      offset += lines[ln].length + 1;
+    }
+  }
+}
+
+function applySpans(text, spans, counts) {
+  if (!spans.length) return text;
+  // Merge overlapping spans; the merged span keeps the type of the earliest, longest one.
+  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const merged = [];
+  for (const s of spans) {
+    const last = merged[merged.length - 1];
+    if (last && s.start < last.end) last.end = Math.max(last.end, s.end);
+    else merged.push({ ...s });
+  }
+  let out = '', pos = 0;
+  for (const s of merged) {
+    out += text.slice(pos, s.start) + placeholder(s.type);
+    counts[s.type] = (counts[s.type] || 0) + 1;
+    pos = s.end;
+  }
+  return out + text.slice(pos);
+}
+
+/**
+ * Redact secrets in a list of strings.
+ * Returns { strings, counts: { type: n }, warning } where warning is set when gitleaks
+ * was wanted but failed (the built-in patterns still ran).
+ */
+export function redactStrings(strings, { gitleaks = findGitleaks(), timeoutMs } = {}) {
+  const spansPer = strings.map((s) => builtinSpans(s));
+  let warning = null;
+  if (gitleaks && strings.some((s) => s.length)) {
+    try { gitleaksSpans(strings, spansPer, { bin: gitleaks, timeoutMs }); } catch (e) {
+      if (!(e instanceof ScanError)) throw e;
+      warning = `${e.message}; scanned with built-in patterns only`;
+    }
+  }
+  const counts = {};
+  const out = strings.map((s, i) => applySpans(s, spansPer[i], counts));
+  return { strings: out, counts, warning };
+}
+
+/** Convenience for one string. */
+export function redact(text, opts) {
+  const r = redactStrings([text], opts);
+  return { text: r.strings[0], counts: r.counts, warning: r.warning };
+}
+
+export function describeCounts(counts) {
+  return Object.entries(counts).map(([t, n]) => (n > 1 ? `${t} ×${n}` : t)).join(', ');
+}
