@@ -29,7 +29,7 @@ backstop, not a fence. See [Limits](#limits).
 1. Clone the repo somewhere permanent:
 
    ```bash
-   git clone https://github.com/<owner>/claude-secret-guard.git ~/claude-secret-guard
+   git clone https://github.com/jeffreyruoss/claude-secret-guard.git ~/claude-secret-guard
    cd ~/claude-secret-guard && npm test
    ```
 
