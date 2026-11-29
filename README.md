@@ -48,7 +48,7 @@ backstop, not a fence. See [Limits](#limits).
        ],
        "PreToolUse": [
          {
-           "matcher": "^(Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*)$",
+           "matcher": "^(Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|mcp__.*)$",
            "hooks": [{ "type": "command", "command": "node /path/to/claude-secret-guard/src/hook.mjs pre", "timeout": 15 }]
          }
        ],
@@ -83,10 +83,10 @@ use the full path to `node` in the commands (`which node`).
 
 | Type | Examples |
 |---|---|
-| Cloud and AI keys | AWS access keys and secret keys, GitHub tokens, Anthropic, OpenAI, Stripe, Slack tokens and webhooks, Google API keys |
+| Cloud and AI keys | AWS access keys and secret keys (including `aws` CLI JSON), GitHub tokens, Anthropic, OpenAI, Stripe, Slack tokens and webhooks, Google API keys |
 | `url-password` | the password in `postgres://user:password@host` |
-| `private-key` | PEM private key blocks, including ones inside JSON strings and cut-off ones |
-| `ssn` | US Social Security numbers written `123-45-6789` |
+| `private-key` | PEM private key blocks, including ones inside JSON strings, split across lines of output, and cut-off ones |
+| `ssn` | US Social Security numbers written `AAA-GG-SSSS` |
 | `card-number` | Luhn-checked card numbers with a real issuer prefix and length. A bare digit run also needs a word like "card" just before it; published test cards (4242…) are ignored |
 
 **gitleaks** adds its ~200 maintained rules: GitLab, npm, PyPI, SendGrid, Hugging Face,
@@ -141,10 +141,13 @@ all, so Claude Code has nothing to apply.
   values and must not be written anywhere. The user sees a one-line `systemMessage`.
 - **UserPromptSubmit** (`hook.mjs prompt`) scans the prompt and any `@file` it mentions
   (up to 2 MB each) and returns `decision: "block"` with a reason that names the types and
-  where they are. Hooks can't edit a prompt, only block it.
-- **PreToolUse** (`hook.mjs pre`) denies a call that would add placeholders: for Edit and
-  MultiEdit, more in `new_string` than in `old_string`; for Write and NotebookEdit, more
-  than the file already holds; for Bash and MCP tools, any at all. Files that legitimately
+  where they are. Hooks can't edit a prompt, only block it. Background task and subagent
+  reports also arrive as prompts; those are passed on with a warning instead, because
+  their text was already sent to Anthropic in the agent's own context and blocking would
+  only lose the report.
+- **PreToolUse** (`hook.mjs pre`) denies a call that would add a placeholder: for Edit and
+  MultiEdit, one in `new_string` that its `old_string` doesn't hold; for Write, one the file
+  doesn't already hold; for NotebookEdit, Bash, PowerShell and MCP tools, any at all. Files that legitimately
   contain placeholder text (like this README) can still be edited.
 - **SessionStart** (`hook.mjs session`) warns when gitleaks is missing.
 
@@ -155,8 +158,9 @@ variable, which is also how to allowlist a false positive from a gitleaks rule.
 
 ## When something goes wrong
 
-The hooks **fail open**: if gitleaks errors or takes longer than 3 seconds, the built-in
-patterns still run and you get a warning. If the hook itself fails, the tool output goes
+The hooks **fail open**: if gitleaks takes longer than 3 seconds it runs again without
+base64 decoding; if it errors, the built-in patterns still run. Either way you get a
+warning. If the hook itself fails, the tool output goes
 through unscanned and you get a warning. A broken scanner never blocks your session.
 
 Warnings and messages name secret types only. Nothing is logged or written to disk.

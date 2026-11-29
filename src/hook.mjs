@@ -14,50 +14,47 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
+import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
 
 const NAME = 'secret-guard';
 
-// String leaves that hold binary data, not text (Read returns images as base64).
-const SKIP_KEYS = new Set(['base64']);
-
-/** Every string in a JSON value, depth first. */
-function collectStrings(value, out = []) {
-  if (typeof value === 'string') out.push(value);
-  else if (Array.isArray(value)) value.forEach((v) => collectStrings(v, out));
-  else if (value && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value)) if (!SKIP_KEYS.has(k)) collectStrings(v, out);
+/** Every string slot in a JSON value, as [container, key] pairs, depth first.
+ *  Iterative, so deeply nested MCP output can't overflow the stack. Skips image data:
+ *  Read's { base64, type: 'image/…' } and Bash's stdout when isImage is set. */
+function stringSlots(root) {
+  const slots = [];
+  const box = { root };
+  const stack = [[box, 'root']];
+  while (stack.length) {
+    const [obj, key] = stack.pop();
+    const v = obj[key];
+    if (typeof v === 'string') { slots.push([obj, key]); continue; }
+    if (!v || typeof v !== 'object') continue;
+    const keys = Object.keys(v);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      if (k === 'base64' && typeof v.type === 'string' && v.type.startsWith('image/')) continue;
+      if (k === 'stdout' && v.isImage === true) continue;
+      stack.push([v, k]);
+    }
   }
-  return out;
-}
-
-/** The same JSON value with each string replaced by next(), in collectStrings order. */
-function replaceStrings(value, next) {
-  if (typeof value === 'string') return next();
-  if (Array.isArray(value)) return value.map((v) => replaceStrings(v, next));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, SKIP_KEYS.has(k) ? v : replaceStrings(v, next)]));
-  }
-  return value;
+  return { box, slots };
 }
 
 function postToolUse(input) {
-  const response = input.tool_response;
-  if (response?.isImage === true) return null; // Bash returned an image as base64
-  const strings = collectStrings(response);
-  if (!strings.length) return null;
-  const { strings: redacted, counts, warning } = redactStrings(strings);
+  const { box, slots } = stringSlots(input.tool_response);
+  if (!slots.length) return null;
+  const { strings: redacted, counts, warning } = redactStrings(slots.map(([o, k]) => o[k]));
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const warn = warning ? `${NAME}: ${warning}.` : null;
   if (!total) return warn ? { systemMessage: warn } : null;
-  let i = 0;
-  const updated = replaceStrings(response, () => redacted[i++]);
+  slots.forEach(([o, k], i) => { o[k] = redacted[i]; }); // tool_response is our own parsed copy
   const what = describeCounts(counts);
   return {
     systemMessage: [`${NAME}: redacted ${total} secret${total > 1 ? 's' : ''} from ${input.tool_name} output (${what}).`, warn].filter(Boolean).join(' '),
     hookSpecificOutput: {
       hookEventName: 'PostToolUse',
-      updatedToolOutput: updated,
+      updatedToolOutput: box.root,
       additionalContext:
         `${NAME} replaced ${total} secret value${total > 1 ? 's' : ''} in this tool output with ` +
         `[REDACTED:<type>] placeholders (${what}). The real values are still in place where the output ` +
@@ -67,7 +64,18 @@ function postToolUse(input) {
   };
 }
 
-const MAX_MENTION_BYTES = 2 * 1024 * 1024;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+/** A regular file's text, or null (missing, not a file, too big). Never opens FIFOs or
+ *  devices, which would block. */
+function readSmallFile(file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return null;
+    if (st.size > MAX_FILE_BYTES) return { tooBig: true };
+    return { text: fs.readFileSync(file, 'utf8') };
+  } catch { return null; }
+}
 
 /** Files named with @ in the prompt. Claude Code attaches their contents directly,
  *  without any tool call, so PostToolUse never sees them. */
@@ -76,28 +84,34 @@ function mentionedFiles(prompt, cwd) {
   for (const m of prompt.matchAll(/(?:^|\s)@("[^"\n]{1,500}"|[^\s"]{1,500})/g)) {
     const ref = m[1].replace(/^"|"$/g, '').replace(/[),.;:!?]+$/, '').replace(/#L\d+(?:-\d+)?$/, '');
     const file = path.resolve(cwd || '.', ref.startsWith('~/') ? path.join(os.homedir(), ref.slice(2)) : ref);
-    try {
-      const st = fs.statSync(file);
-      if (st.isFile() && st.size <= MAX_MENTION_BYTES) files.push({ ref, file });
-    } catch { /* not a file: an agent, an MCP resource, a folder, or a typo */ }
+    const read = readSmallFile(file); // null: an agent, an MCP resource, a folder, or a typo
+    if (read) files.push({ ref, ...read });
   }
   return files;
 }
 
 function userPromptSubmit(input) {
   if (typeof input.prompt !== 'string') return null;
-  const mentions = mentionedFiles(input.prompt, input.cwd);
-  const texts = [input.prompt, ...mentions.map((m) => { try { return fs.readFileSync(m.file, 'utf8'); } catch { return ''; } })];
-  // One scan per text, so the message can say where each secret is.
-  const found = [];
-  let warning = null;
-  texts.forEach((t, i) => {
-    const r = redactStrings([t]);
-    warning ||= r.warning;
-    const what = describeCounts(r.counts);
-    if (what) found.push(i === 0 ? `the prompt (${what})` : `@${mentions[i - 1].ref} (${what})`);
-  });
-  if (!found.length) return warning ? { systemMessage: `${NAME}: ${warning}.` } : null;
+  // Background task and agent reports are delivered into the session as prompts. Their
+  // text came from this session's own agents, so anything in it was already sent to
+  // Anthropic there; blocking would only lose the report. Warn instead.
+  const delivery = input.prompt.trimStart().startsWith('<task-notification>');
+  const mentions = delivery ? [] : mentionedFiles(input.prompt, input.cwd);
+  const scanned = mentions.filter((m) => !m.tooBig);
+  // One scan for all texts (one gitleaks run), counted per text for the message.
+  const r = redactStrings([input.prompt, ...scanned.map((m) => m.text)]);
+  const found = r.countsPer
+    .map((c, i) => [describeCounts(c), i === 0 ? 'the prompt' : `@${scanned[i - 1].ref}`])
+    .filter(([what]) => what)
+    .map(([what, where]) => `${where} (${what})`);
+  const notes = [
+    r.warning && `${NAME}: ${r.warning}.`,
+    ...mentions.filter((m) => m.tooBig).map((m) => `${NAME}: @${m.ref} is over 2 MB and was not scanned.`),
+  ].filter(Boolean);
+  if (delivery && found.length) {
+    notes.unshift(`${NAME}: a background task's report contains secrets (${describeCounts(r.counts)}). It was passed on, not blocked.`);
+  }
+  if (delivery || !found.length) return notes.length ? { systemMessage: notes.join(' ') } : null;
   const inFiles = found.some((f) => f.startsWith('@'));
   return {
     decision: 'block',
@@ -109,13 +123,23 @@ function userPromptSubmit(input) {
   };
 }
 
-function readCount(file, cwd) {
-  if (typeof file !== 'string' || !file) return 0;
-  try { return countPlaceholders(fs.readFileSync(path.resolve(cwd || '.', file), 'utf8')); } catch { return 0; }
+function placeholderCounts(text) {
+  const counts = new Map();
+  if (typeof text === 'string') for (const p of text.match(PLACEHOLDER_RE) || []) counts.set(p, (counts.get(p) || 0) + 1);
+  return counts;
 }
 
-function sumStrings(value) {
-  return collectStrings(value).reduce((n, s) => n + countPlaceholders(s), 0);
+/** Placeholders in `after` beyond what `before` already holds, per placeholder. */
+function added(after, before) {
+  const was = placeholderCounts(before);
+  let n = 0;
+  for (const [p, c] of placeholderCounts(after)) n += Math.max(0, c - (was.get(p) || 0));
+  return n;
+}
+
+function fileText(file, cwd) {
+  if (typeof file !== 'string' || !file) return '';
+  return readSmallFile(path.resolve(cwd || '.', file))?.text || '';
 }
 
 /** How many placeholders the call adds. Text that already contains placeholders (docs,
@@ -123,16 +147,15 @@ function sumStrings(value) {
 function placeholdersAdded(tool, ti, cwd) {
   switch (tool) {
     case 'Edit':
-      return countPlaceholders(ti.new_string) - countPlaceholders(ti.old_string);
+      return added(ti.new_string, ti.old_string);
     case 'MultiEdit':
-      return (ti.edits || []).reduce((n, e) => n + countPlaceholders(e.new_string) - countPlaceholders(e.old_string), 0);
+      return (ti.edits || []).reduce((n, e) => n + added(e?.new_string, e?.old_string), 0);
     case 'Write':
-      return countPlaceholders(ti.content) - readCount(ti.file_path, cwd);
-    case 'NotebookEdit':
-      return countPlaceholders(ti.new_source) - readCount(ti.notebook_path, cwd);
+      return added(ti.content, fileText(ti.file_path, cwd));
     default:
-      // Bash and MCP tools: any placeholder in the input is a fake value about to be used.
-      return sumStrings(ti);
+      // NotebookEdit, Bash, PowerShell and MCP tools: any placeholder in the input is a
+      // fake value about to be written or used.
+      return stringSlots(ti).slots.reduce((n, [o, k]) => n + countPlaceholders(o[k]), 0);
   }
 }
 

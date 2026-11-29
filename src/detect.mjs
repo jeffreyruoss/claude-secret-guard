@@ -71,7 +71,8 @@ const RULES = [
   { type: 'aws-access-key', re: /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b/g, skip: (v) => v.endsWith('EXAMPLE') },
   {
     type: 'aws-secret-key', group: 1,
-    re: /\baws_?secret_?access_?key["']?[^\S\n]{0,5}[:=][^\S\n]{0,5}["']?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])/gi,
+    // Also the AWS CLI's JSON output: "SecretAccessKey": "…".
+    re: /\b(?:aws_?)?secret_?access_?key["']?[^\S\n]{0,5}[:=][^\S\n]{0,5}["']?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])/gi,
   },
   { type: 'github-token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{80,255})\b/g },
   { type: 'anthropic-api-key', re: /\bsk-ant-[a-z]{2,10}\d{0,4}-[A-Za-z0-9_-]{20,300}/g },
@@ -81,9 +82,10 @@ const RULES = [
   { type: 'slack-webhook', re: /https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]{20,200}/g },
   { type: 'google-api-key', re: /\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g },
   {
-    // Only the password part of scheme://user:password@host.
+    // Only the password part of scheme://user:password@host. The password may hold an
+    // unencoded "@": the match runs to the last "@" before the path.
     type: 'url-password',
-    re: /\b[a-zA-Z][a-zA-Z0-9+.-]{1,30}:\/\/[^\s:/@]{0,100}:([^\s/@]{1,200})@/g, group: 1,
+    re: /\b[a-zA-Z][a-zA-Z0-9+.-]{1,30}:\/\/[^\s:/@]{0,100}:([^\s/]{1,200})@/g, group: 1,
     skip: (v) => v.length < 6 || /["'\\]/.test(v) || /^(?:[$<{%*]|x+$|(?:password|passwd|secret|changeme|example)$)/i.test(v),
   },
   { type: 'ssn', re: /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g },
@@ -91,27 +93,28 @@ const RULES = [
 ];
 
 const PEM_BEGIN = /-----BEGIN[ A-Z0-9]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
-// Body of a PEM block: base64, headers such as "Proc-Type: 4,ENCRYPTED", and the
-// literal "\n" escapes found when a key sits inside a JSON string.
-const PEM_BODY = /[A-Za-z0-9+/=\s\\:,.-]{0,16384}/y;
-const PEM_END = /-----END[ A-Z0-9]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
+// Body of a PEM block, one line per repeat: base64, or a header such as
+// "Proc-Type: 4,ENCRYPTED". Lines are split by newlines, spaces, or the literal "\n"
+// escapes found when a key sits inside a JSON string. Prose stops at its punctuation.
+const SEP = String.raw`(?:\r?\n|(?:\\r)?\\n|[ \t])`;
+const PEM_BODY = new RegExp(String.raw`(?:${SEP}{1,4}(?:[A-Za-z0-9+/=]{1,4096}|[A-Za-z][A-Za-z-]{0,39}:[^\n\\]{0,200})){0,600}`, 'y');
+const PEM_END = new RegExp(String.raw`${SEP}{0,4}-----END[ A-Z0-9]{0,40}PRIVATE KEY(?: BLOCK)?-----`, 'y');
+const KEY_LINE = /[A-Za-z0-9+/]{40}/;
 
 function privateKeySpans(text, spans) {
-  let scanned = 0; // headers inside a body already scanned are skipped, keeping this linear
+  let after = 0; // end of the last key found; a BEGIN inside it is part of that key
   for (const m of text.matchAll(PEM_BEGIN)) {
-    if (m.index < scanned) continue;
+    if (m.index < after) continue;
     PEM_BODY.lastIndex = m.index + m[0].length;
     const body = PEM_BODY.exec(text)[0];
-    scanned = m.index + m[0].length + body.length;
     // A header with no key material after it is code or docs that mention the format.
-    if ((body.match(/[A-Za-z0-9+/]/g) || []).length < 40) continue;
-    const endAt = body.indexOf('-----END');
+    if (!KEY_LINE.test(body)) continue;
     let end = m.index + m[0].length + body.length;
-    if (endAt !== -1) {
-      const tail = PEM_END.exec(text.slice(m.index + m[0].length + endAt, m.index + m[0].length + endAt + 80));
-      end = m.index + m[0].length + endAt + (tail ? tail[0].length : 0);
-    }
+    PEM_END.lastIndex = end;
+    const tail = PEM_END.exec(text);
+    if (tail) end += tail[0].length;
     spans.push({ start: m.index, end, type: 'private-key' });
+    after = end;
   }
 }
 
@@ -144,7 +147,7 @@ export function findGitleaks(extraDirs = GITLEAKS_DIRS, envPath = process.env.PA
   const name = process.platform === 'win32' ? 'gitleaks.exe' : 'gitleaks';
   let found = null;
   for (const dir of dirs) {
-    if (!dir) continue;
+    if (!path.isAbsolute(dir)) continue; // a relative entry such as "." would run the project's own file
     const p = path.join(dir, name);
     try { fs.accessSync(p, fs.constants.X_OK); found = p; break; } catch { /* next */ }
   }
@@ -153,13 +156,15 @@ export function findGitleaks(extraDirs = GITLEAKS_DIRS, envPath = process.env.PA
 }
 
 export class ScanError extends Error {}
+class TimeoutError extends ScanError {}
 
 /** Run `gitleaks stdin` on the text. Returns its findings, or throws ScanError with a
  *  message that never includes scanned content. */
-export function runGitleaks(text, { bin = findGitleaks(), timeoutMs = 3000 } = {}) {
+export function runGitleaks(text, { bin = findGitleaks(), timeoutMs = 3000, decode = true } = {}) {
   const proc = spawnSync(bin, [
     'stdin', '--no-banner', '--log-level', 'error',
     '--report-format', 'json', '--report-path', '-', '--exit-code', '0',
+    ...(decode ? [] : ['--max-decode-depth', '0']),
   ], {
     input: text,
     // A neutral folder, so a .gitleaks.toml or .gitleaksignore in the project being
@@ -169,7 +174,8 @@ export function runGitleaks(text, { bin = findGitleaks(), timeoutMs = 3000 } = {
     maxBuffer: 64 * 1024 * 1024,
     encoding: 'utf8',
   });
-  if (proc.error) throw new ScanError(proc.error.code === 'ETIMEDOUT' ? 'gitleaks timed out' : `gitleaks could not run (${proc.error.code || 'error'})`);
+  if (proc.error?.code === 'ETIMEDOUT') throw new TimeoutError('gitleaks timed out');
+  if (proc.error) throw new ScanError(`gitleaks could not run (${proc.error.code || 'error'})`);
   if (proc.status !== 0) throw new ScanError(`gitleaks exited with status ${proc.status ?? proc.signal}`);
   let report;
   try { report = JSON.parse(proc.stdout || '[]'); } catch { throw new ScanError('gitleaks gave no JSON report'); }
@@ -192,18 +198,29 @@ function allIndexes(haystack, needle) {
   return out;
 }
 
-/** Spans for gitleaks findings, mapped back onto the original strings. */
+/** Spans for gitleaks findings, mapped back onto the original strings. Returns a
+ *  warning when gitleaks had to fall back to scanning without decoding. */
 function gitleaksSpans(strings, spansPer, opts) {
   const joined = strings.join('\n');
-  const findings = runGitleaks(joined, opts);
-  if (!findings.length) return;
-  // First line (1-based) of each string within the joined text.
+  let findings, warning = null;
+  try {
+    findings = runGitleaks(joined, opts);
+  } catch (e) {
+    // Decoding nested base64 can get slow on hostile input. Scan again without it, so a
+    // slow page can't switch gitleaks off altogether.
+    if (!(e instanceof TimeoutError)) throw e;
+    findings = runGitleaks(joined, { ...opts, decode: false });
+    warning = 'gitleaks timed out decoding this output, so it was scanned without decoding';
+  }
+  if (!findings.length) return warning;
+  // First and last line (1-based) of each string within the joined text.
   const firstLine = [];
   let line = 1;
   for (const s of strings) { firstLine.push(line); line += (s.match(/\n/g) || []).length + 1; }
   for (const f of findings) {
+    if (f.secret && f.secret.length < MIN_SECRET) continue;
     let located = false;
-    if (f.secret.length >= MIN_SECRET) {
+    if (f.secret) {
       strings.forEach((s, i) => {
         for (const at of allIndexes(s, f.secret)) {
           spansPer[i].push({ start: at, end: at + f.secret.length, type: f.type });
@@ -213,26 +230,30 @@ function gitleaksSpans(strings, spansPer, opts) {
     }
     if (located || !Number.isInteger(f.startLine)) continue;
     // The value isn't in the text as written: gitleaks found it after decoding (base64,
-    // hex, percent-encoding). Redact the long encoded tokens on those lines, or the
-    // whole line if there are none.
-    const i = firstLine.findLastIndex((l) => l <= f.startLine);
-    if (i === -1) continue;
-    const lines = strings[i].split('\n');
-    let offset = 0;
-    for (let ln = 0; ln < lines.length; ln++) {
-      const abs = firstLine[i] + ln;
-      if (abs >= f.startLine && abs <= (f.endLine || f.startLine)) {
-        const before = spansPer[i].length;
-        for (const m of lines[ln].matchAll(B64_TOKEN)) {
-          spansPer[i].push({ start: offset + m.index, end: offset + m.index + m[0].length, type: f.type });
+    // hex, percent-encoding), or it spans several strings. Redact the long encoded
+    // tokens on those lines, or the whole line if there are none, in every string the
+    // finding's lines touch.
+    const lastLine = Number.isInteger(f.endLine) ? f.endLine : f.startLine;
+    strings.forEach((s, i) => {
+      const lines = s.split('\n');
+      if (firstLine[i] > lastLine || firstLine[i] + lines.length - 1 < f.startLine) return;
+      let offset = 0;
+      for (let ln = 0; ln < lines.length; ln++) {
+        const abs = firstLine[i] + ln;
+        if (abs >= f.startLine && abs <= lastLine) {
+          const before = spansPer[i].length;
+          for (const m of lines[ln].matchAll(B64_TOKEN)) {
+            spansPer[i].push({ start: offset + m.index, end: offset + m.index + m[0].length, type: f.type });
+          }
+          if (spansPer[i].length === before && lines[ln].length) {
+            spansPer[i].push({ start: offset, end: offset + lines[ln].length, type: f.type });
+          }
         }
-        if (spansPer[i].length === before && lines[ln].length) {
-          spansPer[i].push({ start: offset, end: offset + lines[ln].length, type: f.type });
-        }
+        offset += lines[ln].length + 1;
       }
-      offset += lines[ln].length + 1;
-    }
+    });
   }
+  return warning;
 }
 
 function applySpans(text, spans, counts) {
@@ -254,23 +275,42 @@ function applySpans(text, spans, counts) {
   return out + text.slice(pos);
 }
 
+/** Built-in spans over the strings joined by newlines, clipped back onto each string,
+ *  so a key split across several strings (one per line, say) is still caught. */
+function builtinSpansPer(strings) {
+  const spansPer = strings.map(() => []);
+  const starts = [];
+  let at = 0;
+  for (const s of strings) { starts.push(at); at += s.length + 1; }
+  for (const span of builtinSpans(strings.join('\n'))) {
+    for (let i = 0; i < strings.length; i++) {
+      const lo = Math.max(span.start, starts[i]), hi = Math.min(span.end, starts[i] + strings[i].length);
+      if (lo < hi) spansPer[i].push({ start: lo - starts[i], end: hi - starts[i], type: span.type });
+    }
+  }
+  return spansPer;
+}
+
 /**
  * Redact secrets in a list of strings.
- * Returns { strings, counts: { type: n }, warning } where warning is set when gitleaks
- * was wanted but failed (the built-in patterns still ran).
+ * Returns { strings, counts: { type: n }, countsPer: [{ type: n }, …], warning }.
+ * warning is set when gitleaks was wanted but failed or was cut short (the built-in
+ * patterns always run).
  */
 export function redactStrings(strings, { gitleaks = findGitleaks(), timeoutMs } = {}) {
-  const spansPer = strings.map((s) => builtinSpans(s));
+  const spansPer = builtinSpansPer(strings);
   let warning = null;
   if (gitleaks && strings.some((s) => s.length)) {
-    try { gitleaksSpans(strings, spansPer, { bin: gitleaks, timeoutMs }); } catch (e) {
+    try { warning = gitleaksSpans(strings, spansPer, { bin: gitleaks, timeoutMs }); } catch (e) {
       if (!(e instanceof ScanError)) throw e;
       warning = `${e.message}; scanned with built-in patterns only`;
     }
   }
   const counts = {};
-  const out = strings.map((s, i) => applySpans(s, spansPer[i], counts));
-  return { strings: out, counts, warning };
+  const countsPer = strings.map(() => ({}));
+  const out = strings.map((s, i) => applySpans(s, spansPer[i], countsPer[i]));
+  for (const c of countsPer) for (const [t, n] of Object.entries(c)) counts[t] = (counts[t] || 0) + n;
+  return { strings: out, counts, countsPer, warning };
 }
 
 /** Convenience for one string. */

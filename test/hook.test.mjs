@@ -65,6 +65,29 @@ test('post: image data is not scanned or changed', () => {
   assert.equal(post('Read', response).raw, '');
 });
 
+test('post: Bash image output skips stdout but still scans stderr', () => {
+  const f = fake('github-pat');
+  const { json } = post('Bash', { stdout: 'iVBORw0KGgo' + f.value, stderr: f.value, interrupted: false, isImage: true });
+  const out = json.hookSpecificOutput.updatedToolOutput;
+  assert.equal(out.stdout, 'iVBORw0KGgo' + f.value);
+  assert.equal(out.stderr, P);
+});
+
+test('post: a field named base64 outside an image is scanned', () => {
+  const f = fake('github-pat');
+  const { json } = post('mcp__files__get', { base64: f.ctx(f.value), type: 'text/plain' });
+  assert.equal(json.hookSpecificOutput.updatedToolOutput.base64, `GITHUB_TOKEN=${P}`);
+});
+
+test('post: deeply nested output is still scanned', () => {
+  const f = fake('github-pat');
+  let v = { text: f.value };
+  for (let i = 0; i < 5000; i++) v = { child: v };
+  const { raw, json } = post('mcp__deep__get', v);
+  assert.ok(!raw.includes(f.value));
+  assert.ok(json.hookSpecificOutput);
+});
+
 test('post: bad input fails open with a warning that quotes nothing', () => {
   const f = fake('github-pat');
   const { raw, json } = run('post', `{"tool_response": "${f.value}`); // truncated JSON
@@ -96,6 +119,22 @@ test('prompt: an @-mentioned file with a secret blocks the prompt', () => {
   assert.ok(!raw.includes(f.value));
   assert.ok(!json.reason.includes('notes.md'));
   assert.equal(run('prompt', { hook_event_name: 'UserPromptSubmit', cwd: dir, prompt: 'see @notes.md and @agent-reviewer' }).raw, '');
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('prompt: a background task report with a secret is passed on with a warning', () => {
+  const f = fake('ssn');
+  const { json } = run('prompt', { hook_event_name: 'UserPromptSubmit', prompt: `<task-notification>\n<task-id>x</task-id>\nresult: ${f.value}\n</task-notification>` });
+  assert.equal(json.decision, undefined);
+  assert.match(json.systemMessage, /background task's report contains secrets \(ssn\)\. It was passed on, not blocked/);
+  assert.ok(!json.systemMessage.includes(f.value));
+});
+
+test('prompt: an @-mentioned file over 2 MB is reported as not scanned', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csg-'));
+  fs.writeFileSync(path.join(dir, 'big.log'), 'x'.repeat(2 * 1024 * 1024 + 1));
+  const { json } = run('prompt', { hook_event_name: 'UserPromptSubmit', cwd: dir, prompt: 'look at @big.log' });
+  assert.match(json.systemMessage, /@big\.log is over 2 MB and was not scanned/);
   fs.rmSync(dir, { recursive: true });
 });
 
@@ -136,6 +175,26 @@ test('pre: Edit that adds a placeholder is denied, one that keeps it is allowed'
 
 test('pre: MultiEdit is counted across its edits', () => {
   assert.ok(denied(pre('MultiEdit', { file_path: '/x', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'K=', new_string: `K=${P}` }] })));
+});
+
+test('pre: removing one placeholder does not pay for adding another', () => {
+  const other = placeholder('ssn');
+  assert.ok(denied(pre('MultiEdit', { file_path: '/x', edits: [{ old_string: `ex ${other}`, new_string: 'ex' }, { old_string: 'K=', new_string: `K=${P}` }] })));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csg-'));
+  const file = path.join(dir, 'doc.md');
+  fs.writeFileSync(file, `Example: ${other}\n`);
+  assert.ok(denied(pre('Write', { file_path: file, content: `TOKEN=${P}\n` })));
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('pre: a Write aimed at a FIFO does not hang', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csg-'));
+  const fifo = path.join(dir, 'pipe');
+  spawnSync('mkfifo', [fifo]);
+  const t = Date.now();
+  assert.equal(pre('Write', { file_path: fifo, content: 'hello' }), null);
+  assert.ok(Date.now() - t < 5000);
+  fs.rmSync(dir, { recursive: true });
 });
 
 test('pre: NotebookEdit that adds a placeholder is denied', () => {

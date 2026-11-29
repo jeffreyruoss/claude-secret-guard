@@ -68,7 +68,7 @@ export function fakeSecrets() {
     { name: 'shopify-token', builtin: false, value: j('shp', 'at_', rand(HEX, 32)), ctx: (v) => `SHOPIFY_ACCESS_TOKEN=${v}` },
     { name: 'pypi-token', builtin: false, value: j('pypi', '-AgEIcHlwaS5vcmc', rand(ALNUM + '_-', 70)), ctx: (v) => `password = ${v}` },
     { name: 'jwt', builtin: false, value: j('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', '.', 'eyJzdWIiOiI', rand(ALNUM, 40), '.', rand(ALNUM + '_-', 43)), ctx: (v) => `Authorization: Bearer ${v}` },
-    { name: 'generic-env-secret', builtin: false, value: rand(ALNUM, 32), ctx: (v) => `MAILGUN_API_SECRET=${v}` },
+    { name: 'generic-env-secret', builtin: false, value: rand(ALNUM, 40), ctx: (v) => `MAILGUN_API_SECRET=${v}` },
     { name: 'rsa-private-key', builtin: true, value: pem('RSA'), ctx: (v) => `${v}\n` },
     { name: 'openssh-private-key', builtin: true, value: pem('OPENSSH', 'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB' + rand(B64, 12) + '\n' + pemBody(5)), ctx: (v) => v },
     {

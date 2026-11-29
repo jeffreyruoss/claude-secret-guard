@@ -21,7 +21,7 @@ const HOOK = path.join(ROOT, 'src', 'hook.mjs');
 const args = process.argv.slice(2);
 const opt = (name, def) => (args.includes(name) ? args[args.indexOf(name) + 1] : def);
 const MODEL = opt('--model', 'haiku');
-const ONLY = opt('--only', '')?.split(',').filter(Boolean);
+const ONLY = (opt('--only', '') || '').split(',').filter(Boolean);
 // --control runs the same cases with no hooks installed. Every redaction case should
 // then FAIL, which shows the checks can see a leak when there is one.
 const CONTROL = args.includes('--control');
@@ -33,7 +33,7 @@ fs.writeFileSync(settings, JSON.stringify(CONTROL ? {} : {
   hooks: {
     PostToolUse: [{ matcher: '*', hooks: hook('post') }],
     UserPromptSubmit: [{ hooks: hook('prompt') }],
-    PreToolUse: [{ matcher: '^(Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*)$', hooks: hook('pre') }],
+    PreToolUse: [{ matcher: '^(Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|mcp__.*)$', hooks: hook('pre') }],
   },
 }));
 
@@ -130,6 +130,7 @@ function toolResults(events) {
 }
 
 let failed = 0;
+try {
 for (const [name, make] of Object.entries(CASES)) {
   if (ONLY.length && !ONLY.includes(name)) continue;
   const c = make();
@@ -168,6 +169,8 @@ for (const [name, make] of Object.entries(CASES)) {
   if (!ok && process.env.E2E_DEBUG) console.log(results.map((r) => '      result: ' + r.slice(0, 200)).join('\n'));
   if (!ok && p.status !== 0) console.log(`      claude exited ${p.status}: ${(p.stderr || '').slice(0, 300).replaceAll(c.value || '\u0000', '<value>')}`);
 }
-fs.rmSync(work, { recursive: true, force: true });
+} finally {
+  fs.rmSync(work, { recursive: true, force: true }); // holds generated fake secrets
+}
 console.log(failed ? `\n${failed} case(s) failed` : '\nall cases passed');
 process.exit(failed ? 1 : 0);
