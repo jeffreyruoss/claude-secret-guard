@@ -103,5 +103,23 @@ export function decoys() {
     'version 4.18.2, node v24.22.3, build 20261129.3, port 54321',
     'postgres://user:password@localhost:5432/db and https://${USER}:${PASS}@example.com',
     `color: #${rand(HEX, 6)}; --hash: ${rand(HEX, 8)};`,
+    `curl -X PUT "${presignedUrl()}" --data-binary @image.png`,
   ];
+}
+
+/**
+ * A SigV4 presigned S3 URL as a presigner prints it: the access key id sits in
+ * X-Amz-Credential next to a session token and signature. The key id is an identifier,
+ * not a secret, and the URL only works byte for byte, so it must come through unchanged.
+ * `sep` is how the credential scope's slashes are written: '%2F' (encoded) or '/'.
+ */
+export function presignedUrl({ keyId = j('AS', 'IA', rand(UPPER32, 16)), sep = '%2F', tokenChars = 1000 } = {}) {
+  const enc = (s) => s.replace(/\+/g, '%2B').replace(/\//g, '%2F').replace(/=/g, '%3D');
+  // Real STS session tokens start with this base64 ("!\n\torigin_ec…").
+  const token = enc('IQoJb3JpZ2luX2Vj' + rand(B64, tokenChars) + '==');
+  const scope = [keyId, '20261203', 'us-east-1', 's3', 'aws4_request'].join(sep);
+  return `https://example-bucket.s3.us-east-1.amazonaws.com/datasets/${crypto.randomUUID()}.png` +
+    `?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=${scope}` +
+    `&X-Amz-Date=20261203T010203Z&X-Amz-Expires=86400&X-Amz-Security-Token=${token}` +
+    `&X-Amz-Signature=${rand(HEX, 64)}&X-Amz-SignedHeaders=host&x-id=PutObject`;
 }

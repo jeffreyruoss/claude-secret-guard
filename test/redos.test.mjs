@@ -2,7 +2,7 @@
 // make a backtracking regex engine try hard: long runs that almost match.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { builtinSpans } from '../src/detect.mjs';
+import { allowedSpans, builtinSpans } from '../src/detect.mjs';
 
 const N = 200_000;
 const fill = (unit) => unit.repeat(Math.ceil(N / unit.length)).slice(0, N);
@@ -28,12 +28,16 @@ const CASES = {
   'pem near-miss header': fill('-----BEGIN ' + 'A '.repeat(30)),
   'ssn-ish': fill('123-45-'),
   'google prefix': fill('AIza'),
+  'presigned credential, no scope': fill('X-Amz-Credential=' + 'A'.repeat(130)),
+  'presigned credential, partial scope': fill('X-Amz-Credential=' + 'A'.repeat(20) + '%2F20261203%2F' + 'a'.repeat(31)),
+  'presigned scope then URL runs': 'X-Amz-Credential=' + 'A'.repeat(20) + '/20261203/us-east-1/s3/aws4_request ' + fill('https://a\\/'),
 };
 
 for (const [name, text] of Object.entries(CASES)) {
   test(`linear time: ${name}`, () => {
     const t = performance.now();
     builtinSpans(text);
+    allowedSpans(text);
     const ms = performance.now() - t;
     assert.ok(ms < 500, `${name} took ${ms.toFixed(0)} ms on ${text.length} chars`);
   });

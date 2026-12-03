@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { builtinSpans, countPlaceholders, findGitleaks, luhn, placeholder, redact, redactStrings } from '../src/detect.mjs';
-import { card, decoys, fakeSecrets, rand } from './fakes.mjs';
+import { card, decoys, fakeSecrets, presignedUrl, rand } from './fakes.mjs';
 
 const GITLEAKS = findGitleaks();
 const BUILTIN = { gitleaks: null };
@@ -121,6 +121,57 @@ test('AWS CLI JSON credentials are redacted', () => {
   const out = redact(json, BUILTIN).text;
   assert.ok(!out.includes(secret));
   assert.equal(countPlaceholders(out), 2);
+});
+
+test('a presigned S3 URL comes through byte for byte', () => {
+  for (let i = 0; i < 25; i++) {
+    // As the Runway MCP's init_upload returns it: the URL twice, once inside a curl command.
+    for (const url of [presignedUrl(), presignedUrl({ sep: '/' })]) {
+      const json = JSON.stringify({ uploadUrls: [url], instructions: `curl -X PUT "${url}" --data-binary @image.png` });
+      assert.equal(redact(json, BUILTIN).text, json);
+    }
+    // JSON that escapes slashes (PHP's json_encode).
+    const escaped = `{"url":"${presignedUrl({ sep: '/' }).replace(/\//g, '\\/')}"}`;
+    assert.equal(redact(escaped, BUILTIN).text, escaped);
+  }
+});
+
+test('a presigned S3 URL comes through byte for byte with gitleaks', { skip: noGitleaks }, () => {
+  // Many random URLs in one output, so a rule that misfires on some signatures or session
+  // tokens shows up. Past ~80 KB gitleaks starts flagging percent-decoded session tokens,
+  // which is why one run here is ~300 KB.
+  for (const n of [30, 200]) {
+    const urls = Array.from({ length: n }, (_, i) => presignedUrl({ sep: i % 2 ? '/' : '%2F' }));
+    const r = redactStrings(urls);
+    assert.deepEqual(r.strings, urls, `${n} URLs`);
+    assert.equal(r.warning, null);
+    const joined = urls.join('\n');
+    assert.equal(redact(joined).text, joined, `${n} URLs in one string`);
+  }
+});
+
+test('a secret written into a presigned URL is still redacted', () => {
+  const f = fakeSecrets().find((x) => x.name === 'github-pat');
+  const url = `${presignedUrl()}&token=${f.value}`;
+  for (const opts of [BUILTIN, ...(GITLEAKS ? [{}] : [])]) {
+    assert.equal(redact(url, opts).text, url.replace(f.value, placeholder('github-token')));
+  }
+});
+
+test('AWS key ids outside a presigned URL scope are still redacted', () => {
+  const keyId = 'AS' + 'IA' + rand('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567', 16);
+  const secret = rand('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', 40);
+  const url = presignedUrl({ keyId });
+  // The same key id next to its secret, in the same output as a URL that uses it.
+  const creds = `[default]\naws_access_key_id = ${keyId}\naws_secret_access_key = ${secret}\n`;
+  for (const opts of [BUILTIN, ...(GITLEAKS ? [{}] : [])]) {
+    const out = redact(`${creds}${url}\n`, opts).text;
+    assert.equal(out, `[default]\naws_access_key_id = ${placeholder('aws-access-key')}\naws_secret_access_key = ${placeholder('aws-secret-key')}\n${url}\n`);
+    // Only a full credential scope (date, region, service, aws4_request) makes it a presigned URL.
+    for (const near of [`X-Amz-Credential=${keyId}`, `X-Amz-Credential=${keyId}%2F20261203%2Fus-east-1`, `Credential=${keyId}/20261203/us-east-1/s3/aws4_request`]) {
+      assert.ok(!redact(near, opts).text.includes(keyId), near.replace(keyId, '<key id>'));
+    }
+  }
 });
 
 test('a URL password with an unencoded @ is redacted in full', () => {

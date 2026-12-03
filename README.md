@@ -97,17 +97,30 @@ hidden in base64 (for example Kubernetes `Secret` manifests).
 almost all real work and would be flagged constantly), and passwords written in prose
 ("the wifi password is bluefish42"). Patterns can't find those reliably.
 
+**Left alone, on purpose:** the AWS access key id in a presigned URL's
+`X-Amz-Credential=<key id>/<date>/<region>/<service>/aws4_request`. A key id is an
+identifier, not a secret (the secret key is never in the URL), and a presigned URL only
+works byte for byte, so redacting it broke uploads such as `curl -X PUT "<presigned URL>"`.
+Key ids anywhere else (credentials files, env vars, `aws` CLI output) are still redacted,
+so when the same key id is in both, the URL still shows it. In long outputs gitleaks'
+generic rule also misfires on pieces of a URL's session token, so inside a whole presigned
+URL (scheme to `X-Amz-Signature`) gitleaks findings are dropped; the built-in patterns
+still apply there.
+
 ### Measured coverage
 
 `node bench/coverage.mjs 20`: 27 kinds of generated fake secret in realistic context,
-20 rounds each, plus 15 kinds of decoy (git SHAs, UUIDs, npm integrity hashes, epoch
+20 rounds each, plus 16 kinds of decoy (git SHAs, UUIDs, npm integrity hashes, epoch
 timestamps, test cards, AWS example keys, `YOUR_API_KEY` placeholders, code that mentions
-a PEM header, phone numbers, IPs, base64 image data…):
+a PEM header, phone numbers, IPs, base64 image data, presigned S3 URLs…):
 
 | | built-in only | gitleaks only | both (default) |
 |---|---|---|---|
 | fake secrets caught | 67% | 81% | 99.8% |
-| decoys changed | 0 of 300 | 0 of 300 | 0 of 300 |
+| decoys changed | 0 of 320 | 20 of 320 | 0 of 320 |
+
+The 20 "gitleaks only" decoy hits are the key ids in presigned URLs, which gitleaks flags
+and the hook then leaves alone (see above).
 
 On ~3,000 ordinary project files (36 MB of code, docs, JSON and lock files) it flagged 16
 values in 7 files. 14 were real-looking keys left in config, notes and build output; 2

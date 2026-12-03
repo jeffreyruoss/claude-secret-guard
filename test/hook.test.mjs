@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { placeholder } from '../src/detect.mjs';
-import { fakeSecrets } from './fakes.mjs';
+import { fakeSecrets, presignedUrl } from './fakes.mjs';
 
 const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'hook.mjs');
 const fake = (name) => fakeSecrets().find((f) => f.name === name);
@@ -77,6 +77,12 @@ test('post: a field named base64 outside an image is scanned', () => {
   const f = fake('github-pat');
   const { json } = post('mcp__files__get', { base64: f.ctx(f.value), type: 'text/plain' });
   assert.equal(json.hookSpecificOutput.updatedToolOutput.base64, `GITHUB_TOKEN=${P}`);
+});
+
+test('post: a presigned upload URL from an MCP tool is passed through untouched', () => {
+  const url = presignedUrl();
+  const text = JSON.stringify({ uploadUrls: [url], instructions: `curl -X PUT "${url}" --data-binary @image.png` });
+  assert.equal(post('mcp__runway__init_upload', [{ type: 'text', text }]).raw, '');
 });
 
 test('post: deeply nested output is still scanned', () => {
@@ -204,6 +210,11 @@ test('pre: NotebookEdit that adds a placeholder is denied', () => {
 test('pre: Bash and MCP inputs with a placeholder are denied', () => {
   assert.ok(denied(pre('Bash', { command: `curl -H "Authorization: Bearer ${P}" https://api.example.com` })));
   assert.ok(denied(pre('mcp__notion__update_page', { page_id: '1', content: { text: `token ${P}` } })));
+});
+
+test('pre: a Bash upload to a presigned URL is allowed', () => {
+  // The second half of the upload flow: the URL Claude was shown, used in a command.
+  assert.equal(pre('Bash', { command: `curl -X PUT "${presignedUrl()}" --data-binary @image.png` }), null);
 });
 
 test('pre: searching for the placeholder text is allowed', () => {

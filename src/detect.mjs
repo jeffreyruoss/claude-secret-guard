@@ -92,6 +92,41 @@ const RULES = [
   { type: 'card-number', re: /(?<![\w.-])(?:\d[ -]?){12,15}\d(?![\w-]|\.\d)/g, check: looksLikeCard },
 ];
 
+// Presigned URLs (AWS SigV4: S3, R2 and the like). The access key id sits in the
+// credential scope, X-Amz-Credential=<key id>/<yyyymmdd>/<region>/<service>/aws4_request,
+// with the slashes written as "/", "%2F" or "\/". A key id is an identifier, not a secret
+// (the secret key never appears in a presigned URL), and the URL only works byte for
+// byte, so it is left alone by every detector. Key ids anywhere else are still redacted.
+// In long outputs (from ~80 KB) gitleaks' generic rule also flags pieces of a URL's
+// session token or credential scope where its input chunks are cut, or the token after
+// percent-decoding it (which falls back to redacting every long token on the line). So
+// within a whole presigned URL, gitleaks findings are dropped too. The built-in patterns
+// still apply there, so a known token format written into the URL is still redacted.
+const SCOPE_SEP = String.raw`(?:\\?/|%2[Ff])`;
+const PRESIGNED_KEY_ID = new RegExp(String.raw`[Xx]-[Aa]mz-[Cc]redential=([A-Z0-9]{16,128})(?=${SCOPE_SEP}\d{8}${SCOPE_SEP}[a-z0-9-]{1,30}${SCOPE_SEP}[a-z0-9-]{1,30}${SCOPE_SEP}aws4_request)`, 'g');
+// A URL up to whitespace, a quote or a bracket; "\/" counts as part of it (JSON escaping).
+const URL_RE = /https?:(?:\\?\/){2}(?:[^\s"'<>`\\]|\\\/){1,16384}/g;
+
+/** Allowed ranges over the text: [{ start, end, kind }]. kind 'key-id': no finding inside
+ *  it is redacted. kind 'url': a whole presigned URL, where gitleaks findings are dropped
+ *  and built-in ones are kept. */
+export function allowedSpans(text) {
+  const keyIds = [];
+  for (const m of text.matchAll(PRESIGNED_KEY_ID)) {
+    const end = m.index + m[0].length;
+    keyIds.push({ start: end - m[1].length, end, kind: 'key-id' });
+  }
+  if (!keyIds.length) return keyIds;
+  const spans = [...keyIds];
+  for (const m of text.matchAll(URL_RE)) {
+    const start = m.index, end = start + m[0].length;
+    if (/[?&]X-Amz-Signature=[0-9a-f]{64}/.test(m[0]) && keyIds.some((k) => k.start > start && k.end <= end)) {
+      spans.push({ start, end, kind: 'url' });
+    }
+  }
+  return spans;
+}
+
 const PEM_BEGIN = /-----BEGIN[ A-Z0-9]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
 // Body of a PEM block, one line per repeat: base64, or a header such as
 // "Proc-Type: 4,ENCRYPTED". Lines are split by newlines, spaces, or the literal "\n"
@@ -223,7 +258,7 @@ function gitleaksSpans(strings, spansPer, opts) {
     if (f.secret) {
       strings.forEach((s, i) => {
         for (const at of allIndexes(s, f.secret)) {
-          spansPer[i].push({ start: at, end: at + f.secret.length, type: f.type });
+          spansPer[i].push({ start: at, end: at + f.secret.length, type: f.type, gitleaks: true });
           located = true;
         }
       });
@@ -243,10 +278,10 @@ function gitleaksSpans(strings, spansPer, opts) {
         if (abs >= f.startLine && abs <= lastLine) {
           const before = spansPer[i].length;
           for (const m of lines[ln].matchAll(B64_TOKEN)) {
-            spansPer[i].push({ start: offset + m.index, end: offset + m.index + m[0].length, type: f.type });
+            spansPer[i].push({ start: offset + m.index, end: offset + m.index + m[0].length, type: f.type, gitleaks: true });
           }
           if (spansPer[i].length === before && lines[ln].length) {
-            spansPer[i].push({ start: offset, end: offset + lines[ln].length, type: f.type });
+            spansPer[i].push({ start: offset, end: offset + lines[ln].length, type: f.type, gitleaks: true });
           }
         }
         offset += lines[ln].length + 1;
@@ -306,6 +341,14 @@ export function redactStrings(strings, { gitleaks = findGitleaks(), timeoutMs } 
       warning = `${e.message}; scanned with built-in patterns only`;
     }
   }
+  // Drop findings that lie wholly inside an allowed range (see allowedSpans). A finding
+  // that reaches past one is kept whole.
+  strings.forEach((s, i) => {
+    const allowed = allowedSpans(s);
+    if (!allowed.length) return;
+    spansPer[i] = spansPer[i].filter((sp) => !allowed.some((a) =>
+      sp.start >= a.start && sp.end <= a.end && (a.kind === 'key-id' || sp.gitleaks)));
+  });
   const counts = {};
   const countsPer = strings.map(() => ({}));
   const out = strings.map((s, i) => applySpans(s, spansPer[i], countsPer[i]));
