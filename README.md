@@ -88,6 +88,10 @@ use the full path to `node` in the commands (`which node`).
 | `private-key` | PEM private key blocks, including ones inside JSON strings, split across lines of output, and cut-off ones |
 | `ssn` | US Social Security numbers written `AAA-GG-SSSS` |
 | `card-number` | Luhn-checked card numbers with a real issuer prefix and length. A bare digit run also needs a word like "card" just before it; published test cards (4242…) are ignored |
+| `stripe-webhook-secret` | Stripe webhook signing secrets (`whsec_…`) |
+| `betterstack-heartbeat` | the token in a Better Stack heartbeat ping URL, which anyone holding it can ping |
+| `totp-secret` | authenticator-app (2FA) secrets: `otpauth://` QR-code URIs, and base32 values stored under a name like `totp_key`, `otp_secret` or WordPress's `_two_factor_totp_key` |
+| `secret-header` | the value of a custom header named `X-…-Key`, `X-…-Token` or `X-…-Secret` in a curl command or a replayed request; it must hold letters and digits, so placeholders pass |
 
 **gitleaks** adds its ~200 maintained rules: GitLab, npm, PyPI, SendGrid, Hugging Face,
 DigitalOcean, Shopify, JWTs, generic `*_SECRET=` / `api_key:` assignments, and secrets

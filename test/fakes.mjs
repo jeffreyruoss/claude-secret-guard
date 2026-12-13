@@ -81,6 +81,26 @@ export function fakeSecrets() {
     { name: 'visa-card', builtin: true, value: group4(card('4', 16)), ctx: (v) => `card on file: ${v} exp 08/29` },
     { name: 'mastercard', builtin: true, value: card('5' + (1 + Math.floor(Math.random() * 5)), 16), ctx: (v) => `"pan": "${v}"` },
     { name: 'amex-card', builtin: true, value: card('37', 15), ctx: (v) => `amex ${v}` },
+    { name: 'stripe-webhook-secret', builtin: true, value: j('wh', 'sec_', rand(ALNUM, 32)), ctx: (v) => `57:# STRIPE_WEBHOOK_SECRET = "${v}"` },
+    {
+      name: 'betterstack-heartbeat', builtin: true, value: rand(ALNUM, 24),
+      ctx: (v) => `{"id":"123456","attributes":{"url":"https:\\/\\/uptime.better${'stack'}.com\\/api\\/v1\\/heartbeat\\/${v}","name":"nightly-cron"}}`,
+    },
+    { name: 'betterstack-heartbeat-md', builtin: true, value: rand(ALNUM, 24), ctx: (v) => `- **Ping URL**: https://uptime.better${'stack'}.com/api/v1/heartbeat/${v}\n` },
+    { name: 'totp-otpauth-uri', builtin: true, value: rand(UPPER32, 32), ctx: (v) => j('otp', 'auth://totp/Example:dev%40example.com?issuer=Example&secret=', v, '&digits=6') },
+    {
+      // WordPress Two-Factor plugin usermeta, as `wp db query` prints it.
+      name: 'totp-usermeta', builtin: true, value: rand(UPPER32, 32),
+      ctx: (v) => `user_id\tmeta_key\tmeta_value\n5\t_two_factor_enabled_providers\ta:1:{i:0;s:15:"Two_Factor_Totp";}\n5\t_two_factor_totp_key\t${v}`,
+    },
+    { name: 'totp-padded-table', builtin: true, value: rand(UPPER32, 16), ctx: (v) => `| _two_factor_enabled_providers | a:1:{i:0;s:15:"Two_Factor_Totp";} |\n| _two_factor_totp_key          | ${v} |` },
+    { name: 'totp-vertical', builtin: true, value: rand(UPPER32, 32), ctx: (v) => `*************************** 1. row ***************************\n  meta_key: _two_factor_totp_key\nmeta_value: ${v}` },
+    { name: 'totp-otpauth-html', builtin: true, value: rand(UPPER32, 32), ctx: (v) => j('<a href="otp', 'auth://totp/ACME Co:dev@example.com?issuer=ACME&amp;secret=', v, '">') },
+    { name: 'totp-otpauth-json', builtin: true, value: rand(UPPER32, 32), ctx: (v) => j('{"uri":"otp', 'auth://totp/Ex:me?issuer=Ex\\u0026secret=', v, '"}') },
+    { name: 'betterstack-heartbeat-encoded', builtin: true, value: rand(ALNUM, 24), ctx: (v) => `url=https%3A%2F%2Fuptime.better${'stack'}.com%2Fapi%2Fv1%2Fheartbeat%2F${v}&schedule=hourly` },
+    { name: 'secret-header-json', builtin: true, value: rand(HEX, 30) + 'a1', ctx: (v) => `headers: { 'Content-Type': 'application/json', 'X-Api-Key': '${v}' }` },
+    { name: 'secret-header-long', builtin: true, value: 'IQoJ' + rand(B64, 900) + '9', ctx: (v) => `> X-Amz-Security-Token: ${v}\n> Host: example.com` },
+    { name: 'secret-header', builtin: true, value: rand(HEX, 38) + 'a1', ctx: (v) => `curl -X GET 'https://example.org/wp-json/site/v1/health' -H 'X-Health-Key: ${v}'` },
   ];
 }
 
@@ -104,6 +124,12 @@ export function decoys() {
     'postgres://user:password@localhost:5432/db and https://${USER}:${PASS}@example.com',
     `color: #${rand(HEX, 6)}; --hash: ${rand(HEX, 8)};`,
     `curl -X PUT "${presignedUrl()}" --data-binary @image.png`,
+    `X-Request-Id: ${uuid}\nX-Api-Key: YOUR_API_KEY_HERE\ncurl -H "X-Api-Key: $API_KEY" -H 'X-Cache-Key: none'`,
+    "const totpKey = generateTotpSecretKey();\nconst mfaSecret = base32Encode(bytes);\n\"two_factor_totp_key\": null, totpSecretLength: 32",
+    'user_id\tmeta_key\tLENGTH(meta_value)\n5\t_two_factor_totp_key\t32\n5\t_two_factor_backup_codes\t412',
+    "headers: { 'X-Api-Key': process.env.API_KEY_2, 'X-Auth-Token': getToken2FromStore() }",
+    'totp_key:\n  description: SOMETHINGLONGUPPERCASE\nmfa_secret: base32encodedvalue',
+    `STRIPE_WEBHOOK_SECRET = whsec_...\nhttps://uptime.better${'stack'}.com/team/t123456/heartbeats/${digits(6)}`,
   ];
 }
 

@@ -78,6 +78,38 @@ const RULES = [
   { type: 'anthropic-api-key', re: /\bsk-ant-[a-z]{2,10}\d{0,4}-[A-Za-z0-9_-]{20,300}/g },
   { type: 'openai-api-key', re: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,300}|\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b/g },
   { type: 'stripe-key', re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,255}\b/g },
+  { type: 'stripe-webhook-secret', re: /\bwhsec_[A-Za-z0-9+/]{24,255}(?![A-Za-z0-9+/])/g },
+  {
+    // A heartbeat ping URL works for anyone who has it. "\/" is JSON escaping (MCP output),
+    // %2F is a URL passed as a query or form parameter.
+    type: 'betterstack-heartbeat', group: 1,
+    re: /\b(?:[a-z0-9-]{1,30}\.)?(?:betterstack|betteruptime)\.com(?:\\?\/|%2[Ff])api(?:\\?\/|%2[Ff])v1(?:\\?\/|%2[Ff])heartbeat(?:\\?\/|%2[Ff])([A-Za-z0-9]{12,128})(?![A-Za-z0-9])/g,
+  },
+  {
+    // The shared secret of an authenticator-app (TOTP) setup: QR-code URIs. The label may
+    // hold spaces; "&" may be HTML-escaped (&amp;) or JSON-escaped (&).
+    type: 'totp-secret', group: 1,
+    re: /\botpauth:(?:\\?\/|%2[Ff]){2}[th]otp(?:\\?\/|%2[Ff])[^\n?"<>]{0,300}\?(?:[^\s"'<>&\\]{0,200}(?:&(?:amp;)?|\\u0026)){0,10}secret=([A-Za-z2-7]{16,128})(?![A-Za-z0-9])/gi,
+  },
+  {
+    // The same secret stored under a name that says so, e.g. WordPress usermeta
+    // `_two_factor_totp_key<TAB>VALUE`, `"otp_secret": "VALUE"`, `| mfa_seed      | VALUE |`
+    // (padded table), or mysql \G output (`meta_key: …totp_key` then `meta_value: VALUE`).
+    // Uppercase base32 only, as authenticator libraries write it: lowercase or mixed-case
+    // values are usually words or identifiers (`base32encodedvalue`, `generateTotpKey2`).
+    type: 'totp-secret', group: 1,
+    re: /(?:totp|hotp|(?<![a-z])otp|2fa|mfa|two[_-]?factor|authenticator)[A-Za-z0-9_-]{0,30}?(?:key|secret|seed)["']?(?:[^\S\n]{0,64}(?:[:=|,]|=>)[^\S\n]{0,5}|\t|\r?\n[^\S\n]{0,30}[A-Za-z_]{1,30}:[^\S\n]{0,5})["']?([A-Za-z2-7]{16,128})(?![A-Za-z0-9+/_-])/gi,
+    skip: (v) => /[a-z]/.test(v),
+  },
+  {
+    // A secret custom header in a curl command, a replayed request or a quoted header map:
+    // `-H 'X-Health-Key: VALUE'`, `"X-Api-Key": "VALUE"`. The value needs letters and
+    // digits, so names and placeholders pass; a bare (unquoted) value in a quoted map is
+    // left alone because it is usually a variable (`'X-Api-Key': process.env.KEY_2`).
+    type: 'secret-header', group: 1,
+    re: /\bX-[A-Za-z0-9-]{0,40}(?:Key|Token|Secret)(?::[^\S\n]{0,5}|["'][^\S\n]{0,5}:[^\S\n]{0,5}["'])([A-Za-z0-9_\-+/=.~]{16,8192})(?![A-Za-z0-9_\-+/=.~])/gi,
+    skip: (v) => !/\d/.test(v) || !/[A-Za-z]/.test(v) || /^(?:your|example|x+$)/i.test(v),
+  },
   { type: 'slack-token', re: /\bxox[abposr]-[A-Za-z0-9-]{10,255}/g },
   { type: 'slack-webhook', re: /https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]{20,200}/g },
   { type: 'google-api-key', re: /\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g },
