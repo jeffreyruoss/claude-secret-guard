@@ -2,11 +2,12 @@
 // Claude Code hook entry point.
 //
 //   node hook.mjs post     PostToolUse: redact secrets in tool output before Claude sees it;
-//                          hold Gmail reads that mention a password
+//                          hold Gmail reads that mention a password (optionally
+//                          second-checked by a local model, see local-model.mjs)
 //   node hook.mjs prompt   UserPromptSubmit: block a prompt that contains a secret, or
 //                          @-mentions a file that does
 //   node hook.mjs pre      PreToolUse: deny edits and commands that would write a placeholder,
-//                          or touch the Gmail allow file
+//                          or touch the Gmail allow file or the guard's config
 //   node hook.mjs session  SessionStart: warn when gitleaks is missing
 //
 // Reads the hook's JSON from stdin and prints the hook's JSON answer on stdout.
@@ -17,6 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
+import { CONFIG_FILE, localModelConfig, screenText } from './local-model.mjs';
 
 const NAME = 'secret-guard';
 
@@ -53,34 +55,47 @@ const PASSWORD_RE = /pass(?:word|wd)|\bpwd\b|\bpw\s*[:=]|\bpass\s*[:=]|\blog-?in
 const ALLOW_FILE = process.env.SECRET_GUARD_GMAIL_ALLOW
   || path.join(os.homedir(), '.config', 'claude-secret-guard', 'gmail-allow.txt');
 const ID_RE = /^[0-9A-Za-z_-]{6,64}$/;
+// Fields the Gmail connector fills in itself (never text from the sender).
+const GMAIL_META_KEYS = new Set(['id', 'threadId', 'messageId', 'historyId', 'internalDate', 'labelIds', 'viewUrl', 'sizeEstimate', 'attachmentIds']);
 
 /** Who each password mention belongs to: the innermost JSON object with an id around it.
  *  A message ({id, threadId}, or a draft's {messageId}) owns its own fields, so allowing a
  *  thread never releases a message in it, including replies that arrive later. A thread
  *  ({id} alone) owns only its own fields, such as a snippet. A mention in plain text, or in
- *  JSON with no id around it, belongs to no email: `unowned`, which no allow entry releases. */
+ *  JSON with no id around it, belongs to no email: `unowned`, which no allow entry releases.
+ *  `textOf` maps each id to all the text it owns and `ids` lists every id that owns text,
+ *  for the optional local-model check. */
 function mentionOwners(texts) {
   const owners = new Set();
+  const parts = new Map();
   let unowned = false;
   for (const text of texts) {
     let root;
     try { root = JSON.parse(text); } catch { root = undefined; }
     if (!root || typeof root !== 'object') { if (PASSWORD_RE.test(text)) unowned = true; continue; }
-    const stack = [[root, null]];
+    const stack = [[root, null, '']];
     while (stack.length) {
-      const [node, owner] = stack.pop();
+      const [node, owner, key] = stack.pop();
       if (typeof node === 'string') {
+        // The text the model reads, labeled by field. Gmail's own ids and links are left out:
+        // a model asked to look for tokens takes their hex for one.
+        if (owner && !GMAIL_META_KEYS.has(key)) {
+          if (!parts.has(owner)) parts.set(owner, []);
+          parts.get(owner).push(key ? `${key}: ${node}` : node);
+        }
         if (PASSWORD_RE.test(node)) { if (owner) owners.add(owner); else unowned = true; }
       } else if (Array.isArray(node)) {
-        for (const v of node) stack.push([v, owner]);
+        for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], owner, key]);
       } else if (node && typeof node === 'object') {
         const own = node.messageId ?? node.id;
         const id = typeof own === 'string' && ID_RE.test(own) ? own : owner;
-        for (const v of Object.values(node)) stack.push([v, id]);
+        const entries = Object.entries(node);
+        for (let i = entries.length - 1; i >= 0; i--) stack.push([entries[i][1], id, entries[i][0]]);
       }
     }
   }
-  return { owners: [...owners], unowned };
+  const textOf = (id) => (parts.get(id) || []).join('\n');
+  return { owners: [...owners], unowned, textOf, ids: [...parts.keys()] };
 }
 
 function allowedIds() {
@@ -88,16 +103,32 @@ function allowedIds() {
   return new Set((read?.text || '').split(/\s+/).filter(Boolean));
 }
 
-function gmailHold(input) {
+/** Holds a Gmail read that mentions a password. Returns { hold } (the hook answer), or
+ *  { note } (a message for the user) when the read goes on to normal scanning, or null. */
+async function gmailCheck(input) {
   if (!GMAIL_READ_RE.test(input.tool_name || '')) return null;
   const { box, slots } = stringSlots(input.tool_response);
   const texts = slots.map(([o, k]) => o[k]);
   if (!texts.some((t) => PASSWORD_RE.test(t))) return null;
-  const { owners, unowned } = mentionOwners(texts);
+  const { owners, unowned, textOf, ids } = mentionOwners(texts);
   const allow = allowedIds();
   if (!unowned && owners.length && owners.every((id) => allow.has(id))) return null;
   const held = owners.filter((id) => !allow.has(id));
   const where = held.length ? `email id${held.length > 1 ? 's' : ''} ${held.join(', ')}` : 'an email in this result';
+  // Optional second pass (off unless the user's config names a local model). A release
+  // passes the whole result on, so the model sees the text of every email in it that isn't
+  // allowed, not only the ones that mention a password: a password can sit in another email
+  // ("sending it separately"). A mention with no email id is never sent or released.
+  const cfg = localModelConfig();
+  let modelNote = cfg.warning ? ` ${NAME}: ${cfg.warning}.` : '';
+  if (cfg.endpoint && !unowned && held.length) {
+    const text = ids.filter((id) => !allow.has(id)).map(textOf).join('\n\n-----\n\n');
+    const r = await screenText(cfg, text);
+    if (r.cleared) {
+      return { note: `${NAME}: ${where} mention${held.length > 1 ? '' : 's'} a password, but the local model found no credential, so it was passed on.` };
+    }
+    modelNote = ` Kept held: ${r.reason}.`;
+  }
   const release = unowned
     ? 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
       'paste you the part you need.'
@@ -115,28 +146,50 @@ function gmailHold(input) {
     first = false;
   }
   return {
-    systemMessage: `${NAME}: held a ${input.tool_name.split('__').pop()} result that mentions a password (${where}).`,
-    hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: box.root, additionalContext: notice },
+    hold: {
+      systemMessage: `${NAME}: held a ${input.tool_name.split('__').pop()} result that mentions a password (${where}).${modelNote}`,
+      hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: box.root, additionalContext: notice },
+    },
   };
 }
 
-/** True if this tool call would write the Gmail allow file. Only the user releases a hold. */
-function writesAllowFile(tool, ti) {
-  const names = [ALLOW_FILE, path.basename(ALLOW_FILE), 'gmail-allow', 'SECRET_GUARD_GMAIL_ALLOW'];
-  const mentions = (s) => typeof s === 'string' && names.some((n) => s.includes(n));
-  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) return mentions(ti.file_path) || mentions(ti.notebook_path);
-  if (/^(Bash|PowerShell)$/.test(tool)) return mentions(ti.command);
-  return false;
+/** Why this tool call is denied as a way around the Gmail hold, or null. Only the user
+ *  changes the allow file and the guard's config (which can turn on the local-model
+ *  release). Best effort: it catches the plain ways, not a determined workaround. */
+function guardBypass(tool, ti, cwd) {
+  const defaultDir = path.join(os.homedir(), '.config', 'claude-secret-guard');
+  const files = [ALLOW_FILE, CONFIG_FILE].map((f) => path.resolve(f));
+  const dirs = [defaultDir, ...files.map((f) => path.dirname(f))];
+  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) {
+    const target = ti.file_path || ti.notebook_path;
+    if (typeof target !== 'string' || !target) return null;
+    if (target.includes('gmail-allow')) return 'files';
+    const abs = path.resolve(cwd || '.', target.replace(/^~(?=\/)/, os.homedir()));
+    let real = abs;
+    try { real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { /* new folder */ }
+    return files.includes(abs) || files.includes(real) || dirs.includes(path.dirname(real)) ? 'files' : null;
+  }
+  if (!/^(Bash|PowerShell)$/.test(tool) || typeof ti.command !== 'string') return null;
+  const c = ti.command;
+  if (/gmail-allow|SECRET_GUARD_/.test(c) || files.some((f) => c.includes(f))) return 'files';
+  // The default folder, however the path is spelled (~/.config/…, cd ~/.config && cd …).
+  if (/claude-secret-guard/.test(c) && /\.config|XDG_CONFIG/.test(c)) return 'files';
+  // A stand-in "model" on the configured port could answer "no credential" to everything.
+  // Words that start a listener, not ones that merely name a server (`grep … serve.sh`).
+  const { port } = localModelConfig();
+  if (port && new RegExp(`(?<![\\d.])${port}(?!\\d)`).test(c)
+    && /listen|createServer|http\.server|SimpleHTTP|socat|\bnc\b|ncat|netcat|--port|(?:^|\s)-[pl]\s|\bPORT=|\bserve\s/i.test(c)) return 'port';
+  return null;
 }
 
-function postToolUse(input) {
-  const held = gmailHold(input);
-  if (held) return held;
+async function postToolUse(input) {
+  const gmail = await gmailCheck(input);
+  if (gmail?.hold) return gmail.hold;
   const { box, slots } = stringSlots(input.tool_response);
-  if (!slots.length) return null;
+  if (!slots.length) return gmail?.note ? { systemMessage: gmail.note } : null;
   const { strings: redacted, counts, warning } = redactStrings(slots.map(([o, k]) => o[k]));
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
-  const warn = warning ? `${NAME}: ${warning}.` : null;
+  const warn = [gmail?.note, warning && `${NAME}: ${warning}.`].filter(Boolean).join(' ') || null;
   if (!total) return warn ? { systemMessage: warn } : null;
   slots.forEach(([o, k], i) => { o[k] = redacted[i]; }); // tool_response is our own parsed copy
   const what = describeCounts(counts);
@@ -252,14 +305,17 @@ function placeholdersAdded(tool, ti, cwd) {
 function preToolUse(input) {
   const tool = input.tool_name || '';
   const ti = input.tool_input || {};
-  if (writesAllowFile(tool, ti)) {
+  const bypass = guardBypass(tool, ti, input.cwd);
+  if (bypass) {
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason:
-          `${NAME}: only the user edits the Gmail allow file. Ask them to check the held email and ` +
-          `add its id themselves, or to paste you the part you need.`,
+        permissionDecisionReason: bypass === 'port'
+          ? `${NAME}: this command would start a server on the port the guard asks its local model on, ` +
+            `which could release held Gmail results. Ask the user to start the model server themselves.`
+          : `${NAME}: only the user edits the Gmail allow file and the guard's config. Ask them to check ` +
+            `the held email and add its id themselves, or to paste you the part you need.`,
       },
     };
   }
@@ -303,7 +359,7 @@ async function main() {
   }
   let answer;
   try {
-    answer = handler(JSON.parse(await readStdin()));
+    answer = await handler(JSON.parse(await readStdin()));
   } catch (e) {
     // Error messages can quote their input (JSON.parse does), so report the type only.
     answer = { systemMessage: `${NAME}: hook failed (${e?.name || 'error'}); this step went ahead unscanned.` };

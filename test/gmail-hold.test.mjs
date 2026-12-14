@@ -1,4 +1,5 @@
-// Gmail reads that mention a password are held whole (see gmailHold in src/hook.mjs).
+// Gmail reads that mention a password are held whole (see gmailCheck in src/hook.mjs).
+// The local-model check is kept off here (no config file), whatever this machine has set up.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,7 +14,8 @@ const ALLOW = path.join(DIR, 'allow.txt');
 
 function run(mode, input) {
   const p = spawnSync(process.execPath, [HOOK, mode], {
-    input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, SECRET_GUARD_GMAIL_ALLOW: ALLOW },
+    input: JSON.stringify(input), encoding: 'utf8',
+    env: { ...process.env, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_CONFIG: path.join(DIR, 'no-config.json') },
   });
   assert.equal(p.status, 0, p.stderr);
   return { raw: p.stdout, json: p.stdout ? JSON.parse(p.stdout) : null };

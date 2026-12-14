@@ -59,3 +59,22 @@ for (const [name, text] of Object.entries(CASES)) {
     assert.ok(ms < 500, `${name} took ${ms.toFixed(0)} ms on ${text.length} chars`);
   });
 }
+
+// The local-model check's "password: value" pattern (src/local-model.mjs).
+import { VALUE_RE } from '../src/local-model.mjs';
+
+const VALUE_CASES = {
+  'keyword and separator runs': fill('pw:'),
+  'keyword then long token': 'password: ' + fill('a'),
+  'keyword then filler runs': fill('password for the a '),
+  'separator words': fill('password is '),
+  'dash runs': fill('pin - '),
+};
+for (const [name, text] of Object.entries(VALUE_CASES)) {
+  test(`linear time, VALUE_RE: ${name}`, () => {
+    const t = performance.now();
+    VALUE_RE.test(text);
+    const ms = performance.now() - t;
+    assert.ok(ms < 500, `${name} took ${ms.toFixed(0)} ms on ${text.length} chars`);
+  });
+}

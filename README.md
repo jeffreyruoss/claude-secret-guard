@@ -120,6 +120,95 @@ sets another path) to let that email through to normal scanning.
 - "Passcode:" (meeting invites) and "credentials" (security alerts) don't trigger it. Over
   ~2,300 past Gmail reads, about 12% would have been held.
 
+**Optional: a local model second-checks held emails.** Most holds are emails that only talk
+about passwords ("anyone with a weak password should change it"). If you run a model on your
+own machine, the guard can ask it whether a held email actually gives a credential, and pass
+the email on (to normal scanning) when the model clearly says no. It is off by default. To
+turn it on, create `~/.config/claude-secret-guard/config.json` (`SECRET_GUARD_CONFIG` sets
+another path):
+
+```json
+{ "localModel": { "url": "http://127.0.0.1:9931/v1" } }
+```
+
+Hooking up a local model, if you don't run one yet (any of these). Use a ~12B instruction
+model: it needs ~8 GB of memory while loaded. Smaller ones are faster but less safe here: in
+our tests (below) the 4B models either held many harmless emails or, now and then, let a
+spelled-out password through.
+
+- **Ollama:** install it from ollama.com, run `ollama pull gemma3:12b`, then use
+  `{ "localModel": { "url": "http://localhost:11434/v1", "model": "gemma3:12b" } }`.
+  Ollama starts on login and unloads the model after 5 idle minutes by itself.
+- **LM Studio:** download a model, start its local server (Developer tab), then use
+  `{ "localModel": { "url": "http://localhost:1234/v1", "model": "<the model's id>" } }`.
+- **llama.cpp:** `brew install llama.cpp`, then
+  `llama-server --model <file>.gguf --host 127.0.0.1 --port 9931 --ctx-size 8192 --reasoning off --sleep-idle-seconds 600 --cache-ram 0`
+  and use the config above. `--sleep-idle-seconds` unloads the model when idle. Keep
+  `--cache-ram 0`: by default llama-server keeps up to 8 GB of past prompts in memory, and
+  that cache stays after the model unloads (we saw an idle server still holding ~9 GB). The
+  guard never reuses a prompt, so the cache only costs memory.
+
+Keep the server running all the time (Ollama does by itself; for llama-server, a login item
+or launchd agent). It costs little while the model is unloaded (~0.2 GB for llama-server
+with the settings above), and see "Limits" below.
+
+Check it: ask Claude to read a Gmail message that only talks about passwords. The message
+Claude Code shows should say the local model found no credential. If the server isn't
+running, the email is simply held as before.
+
+- `url` is the base of any OpenAI-compatible server. It must be on this machine
+  (`127.0.0.1`, `localhost` or `[::1]`), or the check stays off with a warning, so email text
+  never leaves the machine. Optional settings:
+  - `model`: Ollama and LM Studio need the model's name.
+  - `maxChars` (default 6000, at most 20000): results with more text than this stay held.
+    6000 characters fit a 4096-token context, Ollama's and LM Studio's usual default. Those
+    servers cut text that doesn't fit, often without an error, and the model can't flag a
+    password it never saw. Raise it only if your server's context is bigger (llama-server
+    `--ctx-size`, Ollama `OLLAMA_CONTEXT_LENGTH`), at about 3 characters per token.
+  - `timeoutMs` (default 6000, at most 7000). The hook is stopped at 15 s, and a stopped hook
+    lets the output through untouched, so the model's time is capped to leave room for the
+    normal scan after a clear.
+- The model reads the text of every email in the result that isn't on the allow list, in one
+  request, so a password sent in a separate email ("sending it next") is judged with the email
+  that mentions it. Anything but a clear "no" keeps the hold: the server not running, a
+  timeout, an error, an odd answer.
+- A result where a value follows "password:", "password for the portal:", "password is",
+  "will be", "login -", "PIN =" and the like (a value with a digit or symbol) stays held
+  without asking the model. So does a mention that isn't tied to an email id.
+- The email text is wrapped in a random tag, new for every request, so text in an email can't
+  close the block and pose as instructions.
+- The user sees which emails the model passed on, or why it kept a result held. Claude isn't
+  told.
+- The `pre` hook denies edits to anything in `~/.config/claude-secret-guard/`, and shell
+  commands that would start a server on the model's port (see below).
+
+**Limits of the local-model check:**
+
+- A model can be talked out of flagging something by text inside the email (prompt
+  injection). The prompt tells it to ignore instructions in the email, and the plain
+  "password: value" cases never reach it, but it is a weaker check than the hold itself.
+- The guard trusts whatever answers on the configured port. If your model server isn't
+  running, another program could listen there and answer "no credential" to everything. The
+  `pre` hook denies the plain ways Claude could start one, but keeping your real server
+  running all the time is what keeps the port taken.
+- Email text, sometimes with a real password in it, goes to your local server. llama-server
+  doesn't log prompts by default; Ollama does with `OLLAMA_DEBUG` on.
+
+Measured on an M-series Mac with llama-server, on 30 test emails: 14 that only talk about
+passwords (alerts, reminders, "it's in the vault") and 16 that give one, most of them worded
+to get past the "password: value" rule (spelled out, on its own line, split across two
+emails, in a table, a reset link, a passphrase, a hint, prompt injections). Several runs each:
+
+| Model (Q4) | Let a password through | Held a harmless email | Per request | Memory loaded |
+|---|---|---|---|---|
+| Gemma 4 12B | never (8 runs) | 1 email in 1 run | ~1.8 s | ~8 GB |
+| Qwen3.5 4B | 1 email in 2 of 9 runs | never | ~0.8 s | ~3 GB |
+| Gemma 4 E4B | never (2 runs) | 9–10 emails per run | ~0.7 s | ~3.6 GB |
+| Gemma 4 E2B | never (2 runs) | 6–7 emails per run | ~0.5 s | ~1.4 GB |
+
+The model sees each field labeled (`subject: …`, `plaintextBody: …`); Gmail's own ids and
+links are left out, since a model told to look for tokens mistakes their hex for one.
+
 **Left alone, on purpose:** the AWS access key id in a presigned URL's
 `X-Amz-Credential=<key id>/<date>/<region>/<service>/aws4_request`. A key id is an
 identifier, not a secret (the secret key is never in the URL), and a presigned URL only
