@@ -99,7 +99,26 @@ hidden in base64 (for example Kubernetes `Secret` manifests).
 
 **Not caught, on purpose:** names, emails, phone numbers and street addresses (they are in
 almost all real work and would be flagged constantly), and passwords written in prose
-("the wifi password is bluefish42"). Patterns can't find those reliably.
+("the wifi password is bluefish42"). Patterns can't find those reliably, except in Gmail
+(below).
+
+**Gmail reads that mention a password are held whole.** People email logins in prose
+("our login is team@example.org Wint3rHaze88"), so a Gmail MCP search, get, list, read,
+fetch or download result that says "password", "passwd", "pwd", "pw:", "pass:", "login is"
+or "login:" is swapped for a notice with the email ids before Claude sees it. The user
+checks the email, then either pastes Claude the part it needs or adds the email's id to
+`~/.config/claude-secret-guard/gmail-allow.txt` (one per line; `SECRET_GUARD_GMAIL_ALLOW`
+sets another path) to let that email through to normal scanning.
+
+- Ids are per email: allowing a thread releases only the thread's own fields (such as its
+  snippet), never a message in it, so a later reply with a password is held again.
+- A mention that isn't inside a JSON object with an id (plain-text output) can't be
+  released by id; the user pastes what's needed.
+- The `pre` hook denies Edit, Write and shell commands that name the allow file, so only
+  the user releases a hold. Claude is also told not to open a held email another way, but
+  a browser read of mail.google.com isn't checked.
+- "Passcode:" (meeting invites) and "credentials" (security alerts) don't trigger it. Over
+  ~2,300 past Gmail reads, about 12% would have been held.
 
 **Left alone, on purpose:** the AWS access key id in a presigned URL's
 `X-Amz-Credential=<key id>/<date>/<region>/<service>/aws4_request`. A key id is an

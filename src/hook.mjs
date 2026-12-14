@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Claude Code hook entry point.
 //
-//   node hook.mjs post     PostToolUse: redact secrets in tool output before Claude sees it
+//   node hook.mjs post     PostToolUse: redact secrets in tool output before Claude sees it;
+//                          hold Gmail reads that mention a password
 //   node hook.mjs prompt   UserPromptSubmit: block a prompt that contains a secret, or
 //                          @-mentions a file that does
-//   node hook.mjs pre      PreToolUse: deny edits and commands that would write a placeholder
+//   node hook.mjs pre      PreToolUse: deny edits and commands that would write a placeholder,
+//                          or touch the Gmail allow file
 //   node hook.mjs session  SessionStart: warn when gitleaks is missing
 //
 // Reads the hook's JSON from stdin and prints the hook's JSON answer on stdout.
@@ -41,7 +43,95 @@ function stringSlots(root) {
   return { box, slots };
 }
 
+// Gmail reads that mention a password are held whole, not redacted: a password written in
+// prose ("our login is marketing@… Xyz123") has no pattern to match. Claude gets a notice
+// with the email ids instead, and the user checks the email. Calendar-style "Passcode:"
+// lines are left alone on purpose; they'd hold most meeting invites. So is "credentials":
+// it would have held 41 more of ~2,300 past Gmail reads, nearly all security alerts.
+const GMAIL_READ_RE = /^mcp__.*gmail.*__(?:search|get|list|download|read|fetch|batch)_/i;
+const PASSWORD_RE = /pass(?:word|wd)|\bpwd\b|\bpw\s*[:=]|\bpass\s*[:=]|\blog-?in\s*(?:is\b|[:=])/i;
+const ALLOW_FILE = process.env.SECRET_GUARD_GMAIL_ALLOW
+  || path.join(os.homedir(), '.config', 'claude-secret-guard', 'gmail-allow.txt');
+const ID_RE = /^[0-9A-Za-z_-]{6,64}$/;
+
+/** Who each password mention belongs to: the innermost JSON object with an id around it.
+ *  A message ({id, threadId}, or a draft's {messageId}) owns its own fields, so allowing a
+ *  thread never releases a message in it, including replies that arrive later. A thread
+ *  ({id} alone) owns only its own fields, such as a snippet. A mention in plain text, or in
+ *  JSON with no id around it, belongs to no email: `unowned`, which no allow entry releases. */
+function mentionOwners(texts) {
+  const owners = new Set();
+  let unowned = false;
+  for (const text of texts) {
+    let root;
+    try { root = JSON.parse(text); } catch { root = undefined; }
+    if (!root || typeof root !== 'object') { if (PASSWORD_RE.test(text)) unowned = true; continue; }
+    const stack = [[root, null]];
+    while (stack.length) {
+      const [node, owner] = stack.pop();
+      if (typeof node === 'string') {
+        if (PASSWORD_RE.test(node)) { if (owner) owners.add(owner); else unowned = true; }
+      } else if (Array.isArray(node)) {
+        for (const v of node) stack.push([v, owner]);
+      } else if (node && typeof node === 'object') {
+        const own = node.messageId ?? node.id;
+        const id = typeof own === 'string' && ID_RE.test(own) ? own : owner;
+        for (const v of Object.values(node)) stack.push([v, id]);
+      }
+    }
+  }
+  return { owners: [...owners], unowned };
+}
+
+function allowedIds() {
+  const read = readSmallFile(ALLOW_FILE);
+  return new Set((read?.text || '').split(/\s+/).filter(Boolean));
+}
+
+function gmailHold(input) {
+  if (!GMAIL_READ_RE.test(input.tool_name || '')) return null;
+  const { box, slots } = stringSlots(input.tool_response);
+  const texts = slots.map(([o, k]) => o[k]);
+  if (!texts.some((t) => PASSWORD_RE.test(t))) return null;
+  const { owners, unowned } = mentionOwners(texts);
+  const allow = allowedIds();
+  if (!unowned && owners.length && owners.every((id) => allow.has(id))) return null;
+  const held = owners.filter((id) => !allow.has(id));
+  const where = held.length ? `email id${held.length > 1 ? 's' : ''} ${held.join(', ')}` : 'an email in this result';
+  const release = unowned
+    ? 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
+      'paste you the part you need.'
+    : `Once they have, only the user adds the id to ${ALLOW_FILE} (one per line) to let it through, or ` +
+      'they paste you the part you need.';
+  const notice =
+    `[${NAME}: this Gmail result was held because ${where} mentions a password. You did not see ` +
+    `its contents. Ask the user to check that email. ${release} Do not open these emails another ` +
+    `way (browser, download, another tool) to get around the hold.]`;
+  // Keep the response's shape: the first text slot carries the notice, the rest are emptied.
+  let first = true;
+  for (const [o, k] of slots) {
+    if (k === 'type') continue;
+    o[k] = first ? notice : '';
+    first = false;
+  }
+  return {
+    systemMessage: `${NAME}: held a ${input.tool_name.split('__').pop()} result that mentions a password (${where}).`,
+    hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: box.root, additionalContext: notice },
+  };
+}
+
+/** True if this tool call would write the Gmail allow file. Only the user releases a hold. */
+function writesAllowFile(tool, ti) {
+  const names = [ALLOW_FILE, path.basename(ALLOW_FILE), 'gmail-allow', 'SECRET_GUARD_GMAIL_ALLOW'];
+  const mentions = (s) => typeof s === 'string' && names.some((n) => s.includes(n));
+  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) return mentions(ti.file_path) || mentions(ti.notebook_path);
+  if (/^(Bash|PowerShell)$/.test(tool)) return mentions(ti.command);
+  return false;
+}
+
 function postToolUse(input) {
+  const held = gmailHold(input);
+  if (held) return held;
   const { box, slots } = stringSlots(input.tool_response);
   if (!slots.length) return null;
   const { strings: redacted, counts, warning } = redactStrings(slots.map(([o, k]) => o[k]));
@@ -162,6 +252,17 @@ function placeholdersAdded(tool, ti, cwd) {
 function preToolUse(input) {
   const tool = input.tool_name || '';
   const ti = input.tool_input || {};
+  if (writesAllowFile(tool, ti)) {
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          `${NAME}: only the user edits the Gmail allow file. Ask them to check the held email and ` +
+          `add its id themselves, or to paste you the part you need.`,
+      },
+    };
+  }
   if (placeholdersAdded(tool, ti, input.cwd) <= 0) return null;
   return {
     hookSpecificOutput: {
