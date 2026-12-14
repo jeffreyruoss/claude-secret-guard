@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
-import { CONFIG_FILE, localModelConfig, screenText } from './local-model.mjs';
+import { CONFIG_FILE, blankOut, localModelConfig, recheckText, screenText, spellings, wake } from './local-model.mjs';
 
 const NAME = 'secret-guard';
 
@@ -56,35 +56,51 @@ const ALLOW_FILE = process.env.SECRET_GUARD_GMAIL_ALLOW
   || path.join(os.homedir(), '.config', 'claude-secret-guard', 'gmail-allow.txt');
 const ID_RE = /^[0-9A-Za-z_-]{6,64}$/;
 // Fields the Gmail connector fills in itself (never text from the sender).
-const GMAIL_META_KEYS = new Set(['id', 'threadId', 'messageId', 'historyId', 'internalDate', 'labelIds', 'viewUrl', 'sizeEstimate', 'attachmentIds']);
+const GMAIL_META_KEYS = new Set(['id', 'threadId', 'messageId', 'historyId', 'internalDate', 'labelIds', 'viewUrl', 'sizeEstimate', 'attachmentIds', 'nextPageToken', 'resultSizeEstimate']);
+// A run this long is encoded data (base64 and the like) that the model can't read.
+const ENCODED_RE = /[A-Za-z0-9+/_-]{400,}/;
 
 /** Who each password mention belongs to: the innermost JSON object with an id around it.
  *  A message ({id, threadId}, or a draft's {messageId}) owns its own fields, so allowing a
  *  thread never releases a message in it, including replies that arrive later. A thread
  *  ({id} alone) owns only its own fields, such as a snippet. A mention in plain text, or in
  *  JSON with no id around it, belongs to no email: `unowned`, which no allow entry releases.
- *  `textOf` maps each id to all the text it owns and `ids` lists every id that owns text,
- *  for the optional local-model check. */
+ *  `textOf` maps each id to all the text it owns, `ids` lists every id that owns text and
+ *  `free` is the text no id owns, for the optional local-model check: a release passes all
+ *  of it on. `encoded` says some of that text is encoded data the model can't read. */
 function mentionOwners(texts) {
   const owners = new Set();
   const parts = new Map();
+  const free = [];
   let unowned = false;
+  let encoded = false;
   for (const text of texts) {
     let root;
     try { root = JSON.parse(text); } catch { root = undefined; }
-    if (!root || typeof root !== 'object') { if (PASSWORD_RE.test(text)) unowned = true; continue; }
+    if (!root || typeof root !== 'object') {
+      if (PASSWORD_RE.test(text)) unowned = true;
+      free.push(text);
+      if (ENCODED_RE.test(text)) encoded = true;
+      continue;
+    }
     const stack = [[root, null, '']];
     while (stack.length) {
       const [node, owner, key] = stack.pop();
       if (typeof node === 'string') {
         // The text the model reads, labeled by field. Gmail's own ids and links are left out:
         // a model asked to look for tokens takes their hex for one.
-        if (owner && !GMAIL_META_KEYS.has(key)) {
-          if (!parts.has(owner)) parts.set(owner, []);
-          parts.get(owner).push(key ? `${key}: ${node}` : node);
+        if (!GMAIL_META_KEYS.has(key)) {
+          const line = key ? `${key}: ${node}` : node;
+          if (!owner) free.push(line);
+          else {
+            if (!parts.has(owner)) parts.set(owner, []);
+            parts.get(owner).push(line);
+          }
+          if (ENCODED_RE.test(node)) encoded = true;
         }
         if (PASSWORD_RE.test(node)) { if (owner) owners.add(owner); else unowned = true; }
       } else if (Array.isArray(node)) {
+        if (GMAIL_META_KEYS.has(key)) continue;
         for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], owner, key]);
       } else if (node && typeof node === 'object') {
         const own = node.messageId ?? node.id;
@@ -95,7 +111,47 @@ function mentionOwners(texts) {
     }
   }
   const textOf = (id) => (parts.get(id) || []).join('\n');
-  return { owners: [...owners], unowned, textOf, ids: [...parts.keys()] };
+  return { owners: [...owners], unowned, textOf, ids: [...parts.keys()], free: free.join('\n'), encoded };
+}
+
+/** Calls fn(string, key) on every string in a slot (its JSON leaves when it is JSON, else the
+ *  slot itself) except Gmail's own ids and links, and puts back what fn returns. */
+function eachText(slots, fn) {
+  for (const [o, k] of slots) {
+    let root;
+    try { root = JSON.parse(o[k]); } catch { root = undefined; }
+    if (!root || typeof root !== 'object') { o[k] = fn(o[k], k); continue; }
+    const box = { root };
+    const stack = [[box, 'root']];
+    while (stack.length) {
+      const [obj, key] = stack.pop();
+      const v = obj[key];
+      if (typeof v === 'string') { if (!GMAIL_META_KEYS.has(key)) obj[key] = fn(v, key); }
+      else if (v && typeof v === 'object' && !GMAIL_META_KEYS.has(key)) for (const kk of Object.keys(v)) stack.push([v, kk]);
+    }
+    o[k] = JSON.stringify(box.root);
+  }
+}
+
+/** Blanks the values out of every string in the result, inside JSON text too (an escaped
+ *  quote or newline would hide a value from a plain search of the raw text). Gmail's ids and
+ *  links are left alone, so emails keep their ids. Returns how many were blanked out, and
+ *  whether every value was found inside a single string (one the model read across a field
+ *  boundary is in none, and can't be blanked out). */
+function blankSlots(slots, values) {
+  let total = 0;
+  const found = new Set();
+  eachText(slots, (s) => { const { out, n } = blankOut(s, values, found); total += n; return out; });
+  // A value inside a longer one is blanked out with it.
+  const covered = (v) => found.has(v) || [...found].some((w) => w.includes(v));
+  return { n: total, all: values.every(covered) };
+}
+
+/** True if any value is still in a string Claude would read. */
+function stillThere(slots, values) {
+  let left = false;
+  eachText(slots, (s) => { if (values.some((v) => spellings(v).some((f) => s.includes(f)))) left = true; return s; });
+  return left;
 }
 
 function allowedIds() {
@@ -110,7 +166,8 @@ async function gmailCheck(input) {
   const { box, slots } = stringSlots(input.tool_response);
   const texts = slots.map(([o, k]) => o[k]);
   if (!texts.some((t) => PASSWORD_RE.test(t))) return null;
-  const { owners, unowned, textOf, ids } = mentionOwners(texts);
+  const mentions = mentionOwners(texts);
+  const { owners, unowned } = mentions;
   const allow = allowedIds();
   if (!unowned && owners.length && owners.every((id) => allow.has(id))) return null;
   const held = owners.filter((id) => !allow.has(id));
@@ -121,13 +178,36 @@ async function gmailCheck(input) {
   // ("sending it separately"). A mention with no email id is never sent or released.
   const cfg = localModelConfig();
   let modelNote = cfg.warning ? ` ${NAME}: ${cfg.warning}.` : '';
-  if (cfg.endpoint && !unowned && held.length) {
-    const text = ids.filter((id) => !allow.has(id)).map(textOf).join('\n\n-----\n\n');
-    const r = await screenText(cfg, text);
-    if (r.cleared) {
-      return { note: `${NAME}: ${where} mention${held.length > 1 ? '' : 's'} a password, but the local model found no credential, so it was passed on.` };
+  let loading = false;
+  if (cfg.endpoint && !unowned && held.length && mentions.encoded) {
+    modelNote = ' Kept held: it has encoded data the local model can\'t read.';
+  } else if (cfg.endpoint && !unowned && held.length) {
+    // Every email that isn't allowed, plus any text no email owns: all of it is passed on.
+    const textFor = (m) => [...m.ids.filter((id) => !allow.has(id)).map(m.textOf), m.free]
+      .filter(Boolean).join('\n\n-----\n\n');
+    const deadline = AbortSignal.timeout(cfg.timeoutMs); // both reads share it
+    const r = await screenText(cfg, textFor(mentions), deadline);
+    const mention = `${where} mention${held.length > 1 ? '' : 's'} a password`;
+    if (r.cleared) return { note: `${NAME}: ${mention}, but the local model found no credential, so it was passed on.` };
+    let reason = r.reason;
+    if (r.values) {
+      // Blank the credentials out of every string in the result, then have the model read
+      // what Claude would get. Any credential still there, or any doubt, keeps it held.
+      const { n, all } = blankSlots(slots, r.values);
+      const after = mentionOwners(slots.map(([o, k]) => o[k]));
+      const check = !all ? { reason: 'a credential the local model named could not be blanked out' }
+        : after.unowned || stillThere(slots, r.values) ? { reason: 'a credential was still there after blanking out' }
+          : await recheckText(cfg, textFor(after), deadline);
+      if (check.cleared) {
+        return {
+          note: `${NAME}: ${mention}; the local model found ${n === 1 ? 'a credential' : `${n} credentials`} and blanked ${n === 1 ? 'it' : 'them'} out, so the rest was passed on.`,
+          redacted: { box, slots, n },
+        };
+      }
+      reason = check.reason;
     }
-    modelNote = ` Kept held: ${r.reason}.`;
+    loading = /timed out/.test(reason);
+    modelNote = ` Kept held: ${reason}.`;
   }
   const release = unowned
     ? 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
@@ -136,7 +216,9 @@ async function gmailCheck(input) {
       'they paste you the part you need.';
   const notice =
     `[${NAME}: this Gmail result was held because ${where} mentions a password. You did not see ` +
-    `its contents. Ask the user to check that email. ${release} Do not open these emails another ` +
+    `its contents. ${loading ? 'The local model that screens these emails was still loading: ' +
+      'make the same read once more in a few seconds, which may let it through. If it is held again, ' : ''}` +
+    `Ask the user to check that email. ${release} Do not open these emails another ` +
     `way (browser, download, another tool) to get around the hold.]`;
   // Keep the response's shape: the first text slot carries the notice, the rest are emptied.
   let first = true;
@@ -185,9 +267,11 @@ function guardBypass(tool, ti, cwd) {
 async function postToolUse(input) {
   const gmail = await gmailCheck(input);
   if (gmail?.hold) return gmail.hold;
-  const { box, slots } = stringSlots(input.tool_response);
+  // A result the local model blanked credentials out of goes on from that copy.
+  const { box, slots } = gmail?.redacted || stringSlots(input.tool_response);
   if (!slots.length) return gmail?.note ? { systemMessage: gmail.note } : null;
   const { strings: redacted, counts, warning } = redactStrings(slots.map(([o, k]) => o[k]));
+  if (gmail?.redacted) counts.credential = (counts.credential || 0) + gmail.redacted.n;
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const warn = [gmail?.note, warning && `${NAME}: ${warning}.`].filter(Boolean).join(' ') || null;
   if (!total) return warn ? { systemMessage: warn } : null;
@@ -305,6 +389,11 @@ function placeholdersAdded(tool, ti, cwd) {
 function preToolUse(input) {
   const tool = input.tool_name || '';
   const ti = input.tool_input || {};
+  // Start loading the local model now, so it is ready if this read gets held.
+  if (GMAIL_READ_RE.test(tool)) {
+    const cfg = localModelConfig();
+    if (cfg.endpoint) wake(cfg);
+  }
   const bypass = guardBypass(tool, ti, input.cwd);
   if (bypass) {
     return {

@@ -122,9 +122,17 @@ sets another path) to let that email through to normal scanning.
 
 **Optional: a local model second-checks held emails.** Most holds are emails that only talk
 about passwords ("anyone with a weak password should change it"). If you run a model on your
-own machine, the guard can ask it whether a held email actually gives a credential, and pass
-the email on (to normal scanning) when the model clearly says no. It is off by default. To
-turn it on, create `~/.config/claude-secret-guard/config.json` (`SECRET_GUARD_CONFIG` sets
+own machine, the guard asks it about each held result instead:
+
+1. **No credential:** the result is passed on (to normal scanning).
+2. **A credential:** the model names the exact text, the guard blanks it out everywhere in the
+   result (`REDACTED:credential` in brackets), and the model reads the blanked-out result again,
+   told that some values may have been missed. Only if that second read finds nothing left is
+   the rest passed on, so Claude still gets the email minus the credential.
+3. **Anything else** (the model names text that isn't in the email as written, a second read
+   that still finds something, a timeout, an error) keeps the whole result held as before.
+
+It is off by default. To turn it on, create `~/.config/claude-secret-guard/config.json` (`SECRET_GUARD_CONFIG` sets
 another path):
 
 ```json
@@ -156,6 +164,13 @@ Check it: ask Claude to read a Gmail message that only talks about passwords. Th
 Claude Code shows should say the local model found no credential. If the server isn't
 running, the email is simply held as before.
 
+When a Gmail read is about to run, the `pre` hook sends the model a one-token request in the
+background, so a model that unloaded itself starts loading before the result arrives (a cold
+12B took up to ~9 s to load on a busy machine). So each Gmail read loads the model if it is
+asleep, and it stays loaded until it has been idle for the server's idle time. If the model
+still isn't ready in time, the result is held and Claude is told to make the same read once
+more.
+
 - `url` is the base of any OpenAI-compatible server. It must be on this machine
   (`127.0.0.1`, `localhost` or `[::1]`), or the check stays off with a warning, so email text
   never leaves the machine. Optional settings:
@@ -165,28 +180,38 @@ running, the email is simply held as before.
     servers cut text that doesn't fit, often without an error, and the model can't flag a
     password it never saw. Raise it only if your server's context is bigger (llama-server
     `--ctx-size`, Ollama `OLLAMA_CONTEXT_LENGTH`), at about 3 characters per token.
-  - `timeoutMs` (default 6000, at most 7000). The hook is stopped at 15 s, and a stopped hook
-    lets the output through untouched, so the model's time is capped to leave room for the
-    normal scan after a clear.
+  - `timeoutMs` (default and most 7000), for both reads together. The hook is stopped at 15 s,
+    and a stopped hook lets the output through untouched, so the model's time is capped to
+    leave room for the normal scan afterwards.
 - The model reads the text of every email in the result that isn't on the allow list, in one
   request, so a password sent in a separate email ("sending it next") is judged with the email
-  that mentions it. Anything but a clear "no" keeps the hold: the server not running, a
-  timeout, an error, an odd answer.
-- A result where a value follows "password:", "password for the portal:", "password is",
-  "will be", "login -", "PIN =" and the like (a value with a digit or symbol) stays held
-  without asking the model. So does a mention that isn't tied to an email id.
+  that mentions it, and a credential found in one email is blanked out wherever it appears.
+- A value that follows "password:", "password for the portal:", "password is", "will be",
+  "login -", "PIN =" and the like (a value with a digit or symbol) is always blanked out to
+  the end of its line, and its first word wherever else it appears, whatever the model says.
+  A line too long to blank out whole (over ~120 characters) keeps the hold. So does a mention
+  that isn't tied to an email id, and a result with encoded data (base64 and the like) the
+  model can't read.
+- Text in the result that belongs to no email (a search summary) is read by the model too,
+  since it is passed on with the rest.
+- Each credential is blanked out inside every JSON string (so a quote or line break can't
+  hide it behind JSON escaping), and also where it appears HTML-escaped or URL-encoded.
+  Gmail's own ids and dates are left alone. Anything the model names counts, even next to a
+  "no"; a credential it finds but doesn't name, one shorter than 3 characters, or more than
+  12 in one result keep the hold.
 - The email text is wrapped in a random tag, new for every request, so text in an email can't
   close the block and pose as instructions.
-- The user sees which emails the model passed on, or why it kept a result held. Claude isn't
-  told.
+- The user sees which emails the model passed on or blanked credentials out of, or why it
+  kept a result held. Claude isn't told why a result was held.
 - The `pre` hook denies edits to anything in `~/.config/claude-secret-guard/`, and shell
   commands that would start a server on the model's port (see below).
 
 **Limits of the local-model check:**
 
 - A model can be talked out of flagging something by text inside the email (prompt
-  injection). The prompt tells it to ignore instructions in the email, and the plain
-  "password: value" cases never reach it, but it is a weaker check than the hold itself.
+  injection), or miss part of a credential. The prompt tells it to ignore instructions in the
+  email, the plain "password: value" cases are blanked out by rule, and the second read looks
+  for leftovers, but it is a weaker check than the hold itself.
 - The guard trusts whatever answers on the configured port. If your model server isn't
   running, another program could listen there and answer "no credential" to everything. The
   `pre` hook denies the plain ways Claude could start one, but keeping your real server
@@ -197,7 +222,8 @@ running, the email is simply held as before.
 Measured on an M-series Mac with llama-server, on 30 test emails: 14 that only talk about
 passwords (alerts, reminders, "it's in the vault") and 16 that give one, most of them worded
 to get past the "password: value" rule (spelled out, on its own line, split across two
-emails, in a table, a reset link, a passphrase, a hint, prompt injections). Several runs each:
+emails, in a table, a reset link, a passphrase, a hint, prompt injections). Several runs each
+(the yes/no check, before blanking out was added):
 
 | Model (Q4) | Let a password through | Held a harmless email | Per request | Memory loaded |
 |---|---|---|---|---|
@@ -205,6 +231,14 @@ emails, in a table, a reset link, a passphrase, a hint, prompt injections). Seve
 | Qwen3.5 4B | 1 email in 2 of 9 runs | never | ~0.8 s | ~3 GB |
 | Gemma 4 E4B | never (2 runs) | 9–10 emails per run | ~0.7 s | ~3.6 GB |
 | Gemma 4 E2B | never (2 runs) | 6–7 emails per run | ~0.5 s | ~1.4 GB |
+
+With blanking out (Gemma 4 12B, 32 emails: the 30 above plus two more split passwords, 3
+runs): no credential ever reached the output Claude would get, and no harmless email was held
+or changed. Of the 18 credential emails, 13–14 were passed on with the credential blanked
+out; the other 4–5 stayed held, mostly where a hint was left ("the year we opened, twice").
+Harmless emails took ~2.6 s, credential emails ~5.5 s (two reads). In a separate check where
+the first read was made to miss part of a credential on purpose (half a passphrase, one of
+two halves, a street number), the second read caught 16 of 16.
 
 The model sees each field labeled (`subject: …`, `plaintextBody: …`); Gmail's own ids and
 links are left out, since a model told to look for tokens mistakes their hex for one.
