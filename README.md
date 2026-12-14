@@ -149,7 +149,7 @@ spelled-out password through.
   guard never reuses a prompt, so the cache only costs memory.
 
 Keep the server running all the time (Ollama does by itself; for llama-server, a login item
-or launchd agent). It costs little while the model is unloaded (~0.2 GB for llama-server
+or launchd agent). It costs little while the model is unloaded (~0.5 GB for a 12B in llama-server
 with the settings above), and see "Limits" below.
 
 Check it: ask Claude to read a Gmail message that only talks about passwords. The message
