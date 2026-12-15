@@ -5,9 +5,10 @@
 //                          hold Gmail reads that mention a password (optionally
 //                          second-checked by a local model, see local-model.mjs)
 //   node hook.mjs prompt   UserPromptSubmit: block a prompt that contains a secret, or
-//                          @-mentions a file that does
+//                          @-mentions a file that does; "allow-email <id>" releases a hold
 //   node hook.mjs pre      PreToolUse: deny edits and commands that would write a placeholder,
-//                          or touch the Gmail allow file or the guard's config
+//                          touch the Gmail allow file or the guard's config, or pass on the
+//                          release phrase
 //   node hook.mjs session  SessionStart: warn when gitleaks is missing
 //
 // Reads the hook's JSON from stdin and prints the hook's JSON answer on stdout.
@@ -19,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
 import { CONFIG_FILE, blankOut, localModelConfig, recheckText, screenText, spellings, wake } from './local-model.mjs';
-import { logEvent } from './log.mjs';
+import { heldIn, logEvent } from './log.mjs';
 
 const NAME = 'secret-guard';
 
@@ -56,6 +57,17 @@ const PASSWORD_RE = /pass(?:word|wd)|\bpwd\b|\bpw\s*[:=]|\bpass\s*[:=]|\blog-?in
 const ALLOW_FILE = process.env.SECRET_GUARD_GMAIL_ALLOW
   || path.join(os.homedir(), '.config', 'claude-secret-guard', 'gmail-allow.txt');
 const ID_RE = /^[0-9A-Za-z_-]{6,64}$/;
+// The user lets held emails through by sending "allow-email <id> …" as a prompt (see
+// allowFromPrompt). It only releases ids this same session held, so Claude can't start a
+// new session (`claude -p`) to send it, and the pre hook denies shell commands that hold the
+// line with an id (`claude --resume <this session> -p …`).
+const ALLOW_CMD = 'allow-email';
+const ALLOW_PROMPT_RE = /^\s*allow-email((?:[\s,]+[0-9A-Za-z_-]{6,64})+)[\s,]*$/i;
+// The line with an id in it (an id has a digit), in a shell command. Mentions of the phrase
+// alone (a grep, a commit message) pass.
+const RELEASE_RE = /allow-email[\s,'"]+(?=[0-9A-Za-z_-]*\d)[0-9A-Za-z_-]{6,64}/i;
+// The connector's own link to an email (its viewUrl), used in the hold notice.
+const GMAIL_URL_RE = /^https:\/\/mail\.google\.com\/[^\s<>"'`]{1,300}$/;
 // Fields the Gmail connector fills in itself (never text from the sender).
 const GMAIL_META_KEYS = new Set(['id', 'threadId', 'messageId', 'historyId', 'internalDate', 'labelIds', 'viewUrl', 'sizeEstimate', 'attachmentIds', 'nextPageToken', 'resultSizeEstimate']);
 // A run this long is encoded data (base64 and the like) that the model can't read.
@@ -72,6 +84,7 @@ const ENCODED_RE = /[A-Za-z0-9+/_-]{400,}/;
 function mentionOwners(texts) {
   const owners = new Set();
   const parts = new Map();
+  const urls = new Map();
   const free = [];
   let unowned = false;
   let encoded = false;
@@ -106,13 +119,15 @@ function mentionOwners(texts) {
       } else if (node && typeof node === 'object') {
         const own = node.messageId ?? node.id;
         const id = typeof own === 'string' && ID_RE.test(own) ? own : owner;
+        if (id !== owner && !urls.has(id) && typeof node.viewUrl === 'string' && GMAIL_URL_RE.test(node.viewUrl)) urls.set(id, node.viewUrl);
         const entries = Object.entries(node);
         for (let i = entries.length - 1; i >= 0; i--) stack.push([entries[i][1], id, entries[i][0]]);
       }
     }
   }
   const textOf = (id) => (parts.get(id) || []).join('\n');
-  return { owners: [...owners], unowned, textOf, ids: [...parts.keys()], free: free.join('\n'), encoded };
+  const linkOf = (id) => urls.get(id) || `https://mail.google.com/mail/u/0/#all/${id}`;
+  return { owners: [...owners], unowned, textOf, linkOf, ids: [...parts.keys()], free: free.join('\n'), encoded };
 }
 
 /** Calls fn(string, key) on every string in a slot (its JSON leaves when it is JSON, else the
@@ -237,17 +252,24 @@ async function gmailCheck(input) {
     modelNote = ` Kept held: ${reason}.`;
   }
   logEvent({ ...entry, outcome: 'held', reason });
-  const release = unowned
-    ? 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
-      'paste you the part you need.'
-    : `Once they have, only the user adds the id to ${ALLOW_FILE} (one per line) to let it through, or ` +
-      'they paste you the part you need.';
+  const releasable = !unowned && held.length > 0;
+  const links = held.map(mentions.linkOf).join(' ');
+  const allowLine = `${ALLOW_CMD} ${held.join(' ')}`;
+  const release = releasable
+    ? `Give the user ${held.length > 1 ? 'these links' : 'this link'} to check it: ${links} . Once they have, ` +
+      `only the user can let it through, by sending "${allowLine}" as their next message (you cannot), ` +
+      'or they paste you the part you need. Give them that exact line to copy.'
+    : 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
+      'paste you the part you need.';
   const notice =
     `[${NAME}: this Gmail result was held because ${where} mentions a password. You did not see ` +
     `its contents. ${timedOut ? 'The local model that screens these emails did not answer in time (it may ' +
       'have been loading): make the same read once more in a few seconds, which may let it through. If it is held again, ' : ''}` +
-    `Ask the user to check that email. ${release} Do not open these emails another ` +
+    `${release} Do not open these emails another ` +
     `way (browser, download, another tool) to get around the hold.]`;
+  const userHow = releasable
+    ? ` Check ${held.length > 1 ? 'them' : 'it'}: ${links} . To let ${held.length > 1 ? 'them' : 'it'} through, send: ${allowLine}`
+    : '';
   // Keep the response's shape: the first text slot carries the notice, the rest are emptied.
   let first = true;
   for (const [o, k] of slots) {
@@ -257,7 +279,7 @@ async function gmailCheck(input) {
   }
   return {
     hold: {
-      systemMessage: `${NAME}: held a ${tool} result that mentions a password (${where}).${modelNote}`,
+      systemMessage: `${NAME}: held a ${tool} result that mentions a password (${where}).${modelNote}${userHow}`,
       hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: box.root, additionalContext: notice },
     },
   };
@@ -281,6 +303,7 @@ function guardBypass(tool, ti, cwd) {
   }
   if (!/^(Bash|PowerShell)$/.test(tool) || typeof ti.command !== 'string') return null;
   const c = ti.command;
+  if (RELEASE_RE.test(c)) return 'release';
   if (/gmail-allow|SECRET_GUARD_/.test(c) || files.some((f) => c.includes(f))) return 'files';
   // The default folder, however the path is spelled (~/.config/…, cd ~/.config && cd …).
   if (/claude-secret-guard/.test(c) && /\.config|XDG_CONFIG/.test(c)) return 'files';
@@ -345,8 +368,51 @@ function mentionedFiles(prompt, cwd) {
   return files;
 }
 
+/** A prompt that is only "allow-email <id> …": the user lets those held emails through.
+ *  The ids are added to the allow file, and Claude is told to make the read again. Only ids
+ *  this session held count (the Gmail log says which); otherwise nothing is added and the
+ *  prompt goes on to the normal scan with a { note }. */
+function allowFromPrompt(input) {
+  const m = ALLOW_PROMPT_RE.exec(input.prompt);
+  if (!m) return null;
+  const ids = [...new Set(m[1].split(/[\s,]+/).filter(Boolean))];
+  const heldHere = heldIn(input.session_id);
+  if (!heldHere) {
+    return { note: `${NAME}: the Gmail log is off, so ${ALLOW_CMD} can't tell which emails this session held. Add the ids to ${ALLOW_FILE} yourself.` };
+  }
+  // The ids themselves aren't repeated: a mistyped one could be anything, even a token.
+  if (!ids.every((id) => heldHere.has(id))) {
+    return { note: `${NAME}: nothing was added to the Gmail allow list: ${ALLOW_CMD} only lets through emails held in this same session.` };
+  }
+  const have = allowedIds();
+  const add = ids.filter((id) => !have.has(id));
+  try {
+    if (add.length) {
+      fs.mkdirSync(path.dirname(ALLOW_FILE), { recursive: true });
+      const text = readSmallFile(ALLOW_FILE)?.text || '';
+      fs.appendFileSync(ALLOW_FILE, (text && !text.endsWith('\n') ? '\n' : '') + add.join('\n') + '\n');
+    }
+  } catch (e) {
+    return { answer: { systemMessage: `${NAME}: could not write the Gmail allow list (${e?.code || e?.name || 'error'}).` } };
+  }
+  logEvent({ session: input.session_id, tool: 'prompt', held: [], allowed: ids, outcome: 'released' });
+  const what = `email id${ids.length > 1 ? 's' : ''} ${ids.join(', ')}`;
+  return {
+    answer: {
+      systemMessage: `${NAME}: let ${what} through (added to the Gmail allow list).`,
+      hookSpecificOutput: {
+        hookEventName: 'UserPromptSubmit',
+        additionalContext: `The user let ${what} through ${NAME}'s Gmail hold themselves. Make the Gmail ` +
+          'read that was held again: those emails now go through normal secret scanning.',
+      },
+    },
+  };
+}
+
 function userPromptSubmit(input) {
   if (typeof input.prompt !== 'string') return null;
+  const allow = allowFromPrompt(input);
+  if (allow?.answer) return allow.answer;
   // Background task and agent reports are delivered into the session as prompts. Their
   // text came from this session's own agents, so anything in it was already sent to
   // Anthropic there; blocking would only lose the report. Warn instead.
@@ -360,6 +426,7 @@ function userPromptSubmit(input) {
     .filter(([what]) => what)
     .map(([what, where]) => `${where} (${what})`);
   const notes = [
+    allow?.note,
     r.warning && `${NAME}: ${r.warning}.`,
     ...mentions.filter((m) => m.tooBig).map((m) => `${NAME}: @${m.ref} is over 2 MB and was not scanned.`),
   ].filter(Boolean);
@@ -431,8 +498,11 @@ function preToolUse(input) {
         permissionDecisionReason: bypass === 'port'
           ? `${NAME}: this command would start a server on the port the guard asks its local model on, ` +
             `which could release held Gmail results. Ask the user to start the model server themselves.`
-          : `${NAME}: only the user edits the Gmail allow file and the guard's config. Ask them to check ` +
-            `the held email and add its id themselves, or to paste you the part you need.`,
+          : bypass === 'release'
+            ? `${NAME}: this command holds a Gmail release line (${ALLOW_CMD} and an id). Only the user ` +
+              `releases a held email, by sending that line themselves in this session.`
+            : `${NAME}: only the user lets held Gmail through and edits the guard's config. Ask them to ` +
+              `check the held email and send "${ALLOW_CMD} <id>" themselves, or to paste you the part you need.`,
       },
     };
   }

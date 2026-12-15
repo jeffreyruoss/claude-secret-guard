@@ -23,6 +23,24 @@ function defaultFile() {
 
 export const LOG_FILE = process.env.SECRET_GUARD_LOG || defaultFile();
 
+/** The email ids this session held, read back from the log (and the moved-aside one), or
+ *  null when the log is off. */
+export function heldIn(session) {
+  if (LOG_FILE === 'off') return null;
+  const ids = new Set();
+  if (!session) return ids;
+  for (const file of [LOG_FILE + '.1', LOG_FILE]) {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e?.session === session && e.outcome === 'held' && Array.isArray(e.held)) for (const id of e.held) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 /** Appends one entry. Never throws: a log that can't be written must not change a decision. */
 export function logEvent(entry) {
   if (LOG_FILE === 'off') return;

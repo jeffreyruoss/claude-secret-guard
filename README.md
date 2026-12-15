@@ -105,18 +105,27 @@ almost all real work and would be flagged constantly), and passwords written in 
 **Gmail reads that mention a password are held whole.** People email logins in prose
 ("our login is team@example.org Wint3rHaze88"), so a Gmail MCP search, get, list, read,
 fetch or download result that says "password", "passwd", "pwd", "pw:", "pass:", "login is"
-or "login:" is swapped for a notice with the email ids before Claude sees it. The user
-checks the email, then either pastes Claude the part it needs or adds the email's id to
+or "login:" is swapped for a notice with the email ids before Claude sees it. The notice
+gives the user a link to each held email (the connector's own `viewUrl`, or one built from
+the id) and a line to copy. The user checks the email, then either pastes Claude the part it
+needs or sends that line as their next message, `allow-email <id> <id>…`, to let those
+emails through to normal scanning. The `prompt` hook adds the ids to
 `~/.config/claude-secret-guard/gmail-allow.txt` (one per line; `SECRET_GUARD_GMAIL_ALLOW`
-sets another path) to let that email through to normal scanning.
+sets another path; you can also edit it by hand) and tells Claude to make the read again.
 
 - Ids are per email: allowing a thread releases only the thread's own fields (such as its
   snippet), never a message in it, so a later reply with a password is held again.
 - A mention that isn't inside a JSON object with an id (plain-text output) can't be
   released by id; the user pastes what's needed.
-- The `pre` hook denies Edit, Write and shell commands that name the allow file, so only
-  the user releases a hold. Claude is also told not to open a held email another way, but
-  a browser read of mail.google.com isn't checked.
+- `allow-email` only lets through emails held in the same session (the Gmail log below says
+  which), and only when the prompt is that line alone. So Claude can't start another session
+  (`claude -p`, a scheduled prompt, another agent) and send it there. With the log off it
+  adds nothing; edit the allow file by hand. The `pre` hook denies Edit, Write and shell
+  commands that name the allow file, and shell commands that hold the line with an id (such
+  as `claude --resume <this session> -p …`). These catch the plain ways, not a determined
+  workaround (a script that builds the line or the file path, or a forged line in the
+  Gmail log, which Claude can write). Claude is also told not to open a held email another
+  way, but a browser read of mail.google.com isn't checked.
 - "Passcode:" (meeting invites) and "credentials" (security alerts) don't trigger it. Over
   ~2,300 past Gmail reads, about 12% would have been held.
 
@@ -329,7 +338,7 @@ Warnings and messages name secret types only.
 `~/Library/Logs/claude-secret-guard/gmail.jsonl` on macOS, or
 `$XDG_STATE_HOME/claude-secret-guard/gmail.jsonl` (default `~/.local/state`) elsewhere:
 the time, the session, the tool, the email ids held and allowed, what happened (`held`,
-`passed`, `blanked` or `allowed`), the reason it was held, and, with a local model, how much
+`passed`, `blanked`, `allowed`, or `released` when the user sent `allow-email`), the reason it was held, and, with a local model, how much
 text it was sent and how long each read took and what it found. It never holds email text or
 a credential. Reads that don't mention a password aren't logged. Over 1 MB, the file moves
 to `gmail.jsonl.1` (replacing the older one). `SECRET_GUARD_LOG` sets another file, or `off`

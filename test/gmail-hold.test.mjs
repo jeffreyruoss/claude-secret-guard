@@ -135,3 +135,74 @@ test('gmail: Claude cannot write the allow file, only read it', () => {
   assert.ok(denied(pre('Edit', { file_path: path.join(os.homedir(), '.config/claude-secret-guard/gmail-allow.txt'), old_string: 'a', new_string: 'b' })));
   assert.equal(pre('Bash', { command: 'ls ~/.config' }).raw, '');
 });
+
+test('gmail: a hold gives the user a link to each email and the line that lets it through', () => {
+  const url = 'https://mail.google.com/mail/?authuser=me@example.org#all/thread-f:1|msg-f:2';
+  const resp = JSON.stringify({ id: T, messages: [
+    { id: M, threadId: T, viewUrl: url, plaintextBody: 'reset your password here' },
+    { id: M2, threadId: T, plaintextBody: 'pw: Hunter22x' },
+  ] });
+  const r = post('mcp__claude_ai_Gmail__get_thread', resp);
+  for (const text of [r.json.systemMessage, heldText(r)]) {
+    assert.ok(text.includes(url), 'the connector link is used');
+    assert.ok(text.includes(`https://mail.google.com/mail/u/0/#all/${M2}`), 'a link is built when there is none');
+    assert.ok(text.includes(`allow-email ${M} ${M2}`));
+  }
+  const bad = post('mcp__claude_ai_Gmail__get_thread', JSON.stringify({ id: T, viewUrl: 'https://evil.example/x', snippet: 'password reset' }));
+  assert.ok(!bad.raw.includes('evil.example'), 'only Gmail links are passed on');
+  const plain = post('mcp__claude_ai_Gmail__get_thread', `Thread ${T}: password reset`);
+  assert.ok(!plain.json.systemMessage.includes('allow-email'), 'no release line when it cannot be released by id');
+});
+
+const prompt = (text) => run('prompt', { hook_event_name: 'UserPromptSubmit', prompt: text, session_id: 's1', cwd: DIR });
+
+test('gmail: the user sends "allow-email <id>" to let a held email through', () => {
+  fs.rmSync(ALLOW, { force: true });
+  fs.rmSync(LOG, { force: true });
+  // Only ids this session held can be let through.
+  assert.match(prompt(`allow-email ${M}`).json.systemMessage, /only lets through emails held in this same session/);
+  assert.ok(!fs.existsSync(ALLOW));
+  fs.writeFileSync(LOG, [
+    { session: 'other', outcome: 'held', held: [M2] },
+    { session: 's1', outcome: 'held', held: [M] },
+  ].map((e) => JSON.stringify(e)).join('\n') + '\n');
+  assert.match(prompt(`allow-email ${M} ${M2}`).json.systemMessage, /nothing was added/, 'M2 was held in another session');
+  assert.ok(!fs.existsSync(ALLOW));
+  fs.appendFileSync(LOG, JSON.stringify({ session: 's1', outcome: 'held', held: [M2] }) + '\n');
+  const r = prompt(` allow-email ${M}, ${M2}\n`);
+  assert.equal(r.json.decision, undefined, 'the prompt goes on to Claude');
+  assert.match(r.json.systemMessage, new RegExp(`let email ids ${M}, ${M2} through`));
+  assert.match(r.json.hookSpecificOutput.additionalContext, /read that was held again/);
+  assert.equal(fs.readFileSync(ALLOW, 'utf8'), `${M}\n${M2}\n`);
+  prompt(`allow-email ${M}`);
+  assert.equal(fs.readFileSync(ALLOW, 'utf8'), `${M}\n${M2}\n`, 'an id already there is not added twice');
+  assert.equal(post('mcp__claude_ai_Gmail__get_thread', getThread([M, 'password reset'], [M2, 'pw: Hunter22x'])).raw.includes('was held'), false);
+  const logged = fs.readFileSync(LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((e) => e.outcome === 'released');
+  assert.deepEqual(logged.allowed, [M, M2]);
+  fs.rmSync(ALLOW);
+  for (const text of [`please allow-email ${M}`, 'allow-email', `allow-email ${M} and the rest`]) {
+    assert.equal(prompt(text).raw, '', text);
+    assert.ok(!fs.existsSync(ALLOW), text);
+  }
+  // With the log off, it can't check, so it adds nothing.
+  const off = run('prompt', { hook_event_name: 'UserPromptSubmit', prompt: `allow-email ${M}`, session_id: 's1' }, { SECRET_GUARD_LOG: 'off' });
+  assert.match(off.json.systemMessage, /log is off/);
+  assert.ok(!fs.existsSync(ALLOW));
+});
+
+test('gmail: a pasted token after allow-email is not added, and the prompt is still scanned', () => {
+  fs.rmSync(LOG, { force: true });
+  const token = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';
+  const r = prompt(`allow-email ${token}`);
+  assert.ok(!fs.existsSync(ALLOW));
+  assert.ok(!r.raw.includes(token), 'the token is not echoed');
+  assert.equal(r.json.decision, 'block');
+});
+
+test('gmail: Claude cannot run the release line in a shell command', () => {
+  const denied = (r) => r.json?.hookSpecificOutput?.permissionDecision === 'deny';
+  assert.ok(denied(pre('Bash', { command: `claude -p "allow-email ${T}"` })));
+  assert.ok(denied(pre('Bash', { command: `claude --resume s1 -p 'ALLOW-EMAIL  ${T}'` })));
+  assert.equal(pre('Bash', { command: 'git commit -m "Release holds with allow-email"' }).raw, '');
+  assert.equal(pre('Bash', { command: 'grep -n allow-email src/hook.mjs' }).raw, '');
+});
