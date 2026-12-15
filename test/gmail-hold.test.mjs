@@ -11,11 +11,12 @@ import { fileURLToPath } from 'node:url';
 const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'hook.mjs');
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-gmail-'));
 const ALLOW = path.join(DIR, 'allow.txt');
+const LOG = path.join(DIR, 'gmail.jsonl');
 
-function run(mode, input) {
+function run(mode, input, env = {}) {
   const p = spawnSync(process.execPath, [HOOK, mode], {
     input: JSON.stringify(input), encoding: 'utf8',
-    env: { ...process.env, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_CONFIG: path.join(DIR, 'no-config.json') },
+    env: { ...process.env, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_CONFIG: path.join(DIR, 'no-config.json'), SECRET_GUARD_LOG: LOG, ...env },
   });
   assert.equal(p.status, 0, p.stderr);
   return { raw: p.stdout, json: p.stdout ? JSON.parse(p.stdout) : null };
@@ -100,6 +101,30 @@ test('gmail: no password mention, or a tool that does not read mail, is not held
   assert.equal(post('mcp__claude_ai_Gmail__create_draft', 'draft about the password change').raw, '');
   assert.equal(post('mcp__notes__get', [{ type: 'text', text: 'my password is Wint3rHaze88' }]).raw, '');
   assert.ok(post('mcp__gmail__read_email', thread(T, 'password: x')).json, 'other Gmail servers are covered');
+});
+
+test('gmail: each hold and allow-list release is logged with its ids and reason, never the email text', () => {
+  fs.rmSync(LOG, { force: true });
+  post('mcp__claude_ai_Gmail__search_threads', thread(T, PROSE));
+  withAllow([M], () => post('mcp__claude_ai_Gmail__get_thread', getThread([M, 'reset your password here'])));
+  post('mcp__claude_ai_Gmail__get_thread', thread(T, 'no mention here'));
+  const raw = fs.readFileSync(LOG, 'utf8');
+  assert.ok(!raw.includes('Wint3rHaze88') && !raw.includes('team@example.org') && !raw.includes('reset your'), 'email text leaked into the log');
+  const [held, allowed, ...rest] = raw.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(rest.length, 0, 'a read with no mention is not logged');
+  assert.deepEqual([held.tool, held.outcome, held.held, held.model, held.reason], ['search_threads', 'held', [T], 'off', 'it mentions a password']);
+  assert.ok(!Number.isNaN(Date.parse(held.time)));
+  assert.deepEqual([allowed.outcome, allowed.allowed, allowed.held], ['allowed', [M], []]);
+});
+
+test('gmail: the log can be turned off, and a full log moves aside', () => {
+  fs.rmSync(LOG, { force: true });
+  run('post', { hook_event_name: 'PostToolUse', tool_name: 'mcp__claude_ai_Gmail__get_thread', tool_input: {}, tool_response: thread(T, PROSE) }, { SECRET_GUARD_LOG: 'off' });
+  assert.ok(!fs.existsSync(LOG));
+  fs.writeFileSync(LOG, 'x'.repeat(1024 * 1024 + 1));
+  post('mcp__claude_ai_Gmail__get_thread', thread(T, PROSE));
+  assert.equal(fs.statSync(LOG + '.1').size, 1024 * 1024 + 1);
+  assert.equal(JSON.parse(fs.readFileSync(LOG, 'utf8')).outcome, 'held');
 });
 
 test('gmail: Claude cannot write the allow file, only read it', () => {

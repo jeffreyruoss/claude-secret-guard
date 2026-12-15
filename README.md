@@ -202,7 +202,8 @@ more.
 - The email text is wrapped in a random tag, new for every request, so text in an email can't
   close the block and pose as instructions.
 - The user sees which emails the model passed on or blanked credentials out of, or why it
-  kept a result held. Claude isn't told why a result was held.
+  kept a result held, and the Gmail log (see "When something goes wrong") keeps each
+  decision with the time every read took. Claude isn't told why a result was held.
 - The `pre` hook denies edits to anything in `~/.config/claude-secret-guard/`, and shell
   commands that would start a server on the model's port (see below).
 
@@ -322,7 +323,25 @@ base64 decoding; if it errors, the built-in patterns still run. Either way you g
 warning. If the hook itself fails, the tool output goes
 through unscanned and you get a warning. A broken scanner never blocks your session.
 
-Warnings and messages name secret types only. Nothing is logged or written to disk.
+Warnings and messages name secret types only.
+
+**The Gmail log.** Each Gmail read that mentions a password adds one line (JSON) to
+`~/Library/Logs/claude-secret-guard/gmail.jsonl` on macOS, or
+`$XDG_STATE_HOME/claude-secret-guard/gmail.jsonl` (default `~/.local/state`) elsewhere:
+the time, the session, the tool, the email ids held and allowed, what happened (`held`,
+`passed`, `blanked` or `allowed`), the reason it was held, and, with a local model, how much
+text it was sent and how long each read took and what it found. It never holds email text or
+a credential. Reads that don't mention a password aren't logged. Over 1 MB, the file moves
+to `gmail.jsonl.1` (replacing the older one). `SECRET_GUARD_LOG` sets another file, or `off`
+turns it off. Nothing else is written to disk.
+
+```bash
+tail -5 ~/Library/Logs/claude-secret-guard/gmail.jsonl | jq -c '{time, outcome, reason, model}'
+```
+
+The log is outside the guard's config folder, so Claude can read it when you ask why
+something was held. That tells Claude the reasons the chat itself leaves out, but nothing
+from the email.
 
 ## Limits
 

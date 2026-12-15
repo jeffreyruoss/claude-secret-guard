@@ -14,6 +14,7 @@ const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src'
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-model-'));
 const CONFIG = path.join(DIR, 'config.json');
 const ALLOW = path.join(DIR, 'allow.txt');
+const LOG = path.join(DIR, 'gmail.jsonl');
 
 // The fake model: `answer` is what it replies with; `requests` records what it was sent.
 let answer = () => ({ contains_credential: false });
@@ -44,7 +45,7 @@ const local = (extra = {}) => ({ localModel: { url: `http://127.0.0.1:${port}/v1
 function run(mode, input) {
   return new Promise((ok, fail) => {
     const p = spawn(process.execPath, [HOOK, mode], {
-      env: { ...process.env, SECRET_GUARD_CONFIG: CONFIG, SECRET_GUARD_GMAIL_ALLOW: ALLOW },
+      env: { ...process.env, SECRET_GUARD_CONFIG: CONFIG, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_LOG: LOG },
     });
     let out = '', err = '';
     p.stdout.on('data', (c) => { out += c; });
@@ -323,7 +324,30 @@ test('a timeout tells Claude to try the same read once more, since the model may
   answer = () => 'hang';
   const r = await post(message(M, TALK));
   assert.ok(held(r));
-  assert.match(r.json.hookSpecificOutput.additionalContext, /still loading: make the same read once more/);
+  assert.match(r.json.hookSpecificOutput.additionalContext, /did not answer in time \(it may have been loading\): make the same read once more/);
+  assert.match(r.json.systemMessage, /timed out after 0\.\d s/);
+}));
+
+test('the log records what the model said and how long each read took, never the email or the credential', () => fresh(local({ timeoutMs: 300 }), async () => {
+  fs.rmSync(LOG, { force: true });
+  await post(message(M, TALK)); // cleared
+  requests = [];
+  answer = finds('Wint3rHaze88');
+  await post(message(M, `${TALK}\n\nWint3rHaze88`)); // blanked out
+  answer = () => 'hang';
+  await post(message(M, TALK)); // timed out
+  const raw = fs.readFileSync(LOG, 'utf8');
+  assert.ok(!raw.includes('Wint3rHaze88') && !raw.includes('weak password'), 'email text leaked into the log');
+  const [cleared, blanked, timedOut] = raw.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(cleared.outcome, 'passed');
+  assert.deepEqual(cleared.model.map((x) => [x.step, x.result]), [['first read', 'no credential']]);
+  assert.ok(cleared.chars > TALK.length && Number.isInteger(cleared.model[0].ms));
+  assert.equal(blanked.outcome, 'blanked');
+  assert.equal(blanked.blanked, 1);
+  assert.deepEqual(blanked.model.map((x) => [x.step, x.result]), [['first read', 'named 1'], ['second read', 'no credential']]);
+  assert.equal(timedOut.outcome, 'held');
+  assert.match(timedOut.reason, /^the local model timed out after 0\.\d s$/);
+  assert.ok(timedOut.model[0].ms >= 250, `ms ${timedOut.model[0].ms}`);
 }));
 
 test('a Gmail read wakes the local model before it runs, and does nothing without a config', () => fresh(local(), async () => {
@@ -400,6 +424,16 @@ test('allowed emails are not sent to the model; only the held ones are', () => f
 test('a mention with no email id is never sent to the model', () => fresh(local(), async () => {
   const r = await post('Subject: your password was changed', 'mcp__claude_ai_Gmail__get_message');
   assert.ok(held(r));
+  assert.equal(requests.length, 0);
+}));
+
+test('a mention only in a label or a field name is held without asking the model', () => fresh(local(), async () => {
+  for (const resp of [
+    JSON.stringify({ id: M, threadId: T, labelIds: ['Label_Passwords'], plaintextBody: 'hello' }),
+    JSON.stringify({ id: M, threadId: T, password: 'x', plaintextBody: 'hello' }),
+  ]) {
+    assert.ok(held(await post(resp)), resp);
+  }
   assert.equal(requests.length, 0);
 }));
 

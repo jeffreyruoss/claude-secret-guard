@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
 import { CONFIG_FILE, blankOut, localModelConfig, recheckText, screenText, spellings, wake } from './local-model.mjs';
+import { logEvent } from './log.mjs';
 
 const NAME = 'secret-guard';
 
@@ -169,8 +170,14 @@ async function gmailCheck(input) {
   const mentions = mentionOwners(texts);
   const { owners, unowned } = mentions;
   const allow = allowedIds();
-  if (!unowned && owners.length && owners.every((id) => allow.has(id))) return null;
   const held = owners.filter((id) => !allow.has(id));
+  const tool = (input.tool_name || '').split('__').pop();
+  // What the log records (log.mjs): ids, sizes, timings and reasons, never email text.
+  const entry = { session: input.session_id, tool, held, allowed: owners.filter((id) => allow.has(id)) };
+  if (!unowned && owners.length && !held.length) {
+    logEvent({ ...entry, outcome: 'allowed' });
+    return null;
+  }
   const where = held.length ? `email id${held.length > 1 ? 's' : ''} ${held.join(', ')}` : 'an email in this result';
   // Optional second pass (off unless the user's config names a local model). A release
   // passes the whole result on, so the model sees the text of every email in it that isn't
@@ -178,18 +185,36 @@ async function gmailCheck(input) {
   // ("sending it separately"). A mention with no email id is never sent or released.
   const cfg = localModelConfig();
   let modelNote = cfg.warning ? ` ${NAME}: ${cfg.warning}.` : '';
-  let loading = false;
-  if (cfg.endpoint && !unowned && held.length && mentions.encoded) {
-    modelNote = ' Kept held: it has encoded data the local model can\'t read.';
-  } else if (cfg.endpoint && !unowned && held.length) {
+  let reason = unowned ? 'part of the result is not tied to an email id' : 'it mentions a password';
+  let timedOut = false;
+  if (!cfg.endpoint) entry.model = cfg.warning ? `off: ${cfg.warning}` : 'off';
+  else if (unowned || !held.length) entry.model = 'not asked: part of the result is not tied to an email id';
+  else if (mentions.encoded) {
+    entry.model = 'not asked: encoded data';
+    reason = 'it has encoded data the local model can\'t read';
+    modelNote = ` Kept held: ${reason}.`;
+  } else {
     // Every email that isn't allowed, plus any text no email owns: all of it is passed on.
     const textFor = (m) => [...m.ids.filter((id) => !allow.has(id)).map(m.textOf), m.free]
       .filter(Boolean).join('\n\n-----\n\n');
     const deadline = AbortSignal.timeout(cfg.timeoutMs); // both reads share it
-    const r = await screenText(cfg, textFor(mentions), deadline);
+    // Each read, timed for the log.
+    const reads = entry.model = [];
+    const timed = async (step, run) => {
+      const started = Date.now();
+      const r = await run();
+      reads.push({ step, ms: Date.now() - started, result: r.cleared ? 'no credential' : r.values ? `named ${r.values.length}` : r.reason });
+      return r;
+    };
+    const text = textFor(mentions);
+    entry.chars = text.length;
+    const r = await timed('first read', () => screenText(cfg, text, deadline));
     const mention = `${where} mention${held.length > 1 ? '' : 's'} a password`;
-    if (r.cleared) return { note: `${NAME}: ${mention}, but the local model found no credential, so it was passed on.` };
-    let reason = r.reason;
+    if (r.cleared) {
+      logEvent({ ...entry, outcome: 'passed' });
+      return { note: `${NAME}: ${mention}, but the local model found no credential, so it was passed on.` };
+    }
+    reason = r.reason;
     if (r.values) {
       // Blank the credentials out of every string in the result, then have the model read
       // what Claude would get. Any credential still there, or any doubt, keeps it held.
@@ -197,8 +222,9 @@ async function gmailCheck(input) {
       const after = mentionOwners(slots.map(([o, k]) => o[k]));
       const check = !all ? { reason: 'a credential the local model named could not be blanked out' }
         : after.unowned || stillThere(slots, r.values) ? { reason: 'a credential was still there after blanking out' }
-          : await recheckText(cfg, textFor(after), deadline);
+          : await timed('second read', () => recheckText(cfg, textFor(after), deadline));
       if (check.cleared) {
+        logEvent({ ...entry, outcome: 'blanked', blanked: n });
         return {
           note: `${NAME}: ${mention}; the local model found ${n === 1 ? 'a credential' : `${n} credentials`} and blanked ${n === 1 ? 'it' : 'them'} out, so the rest was passed on.`,
           redacted: { box, slots, n },
@@ -206,9 +232,11 @@ async function gmailCheck(input) {
       }
       reason = check.reason;
     }
-    loading = /timed out/.test(reason);
+    timedOut = /timed out/.test(reason);
+    if (timedOut) reason += ` after ${(reads.reduce((s, x) => s + x.ms, 0) / 1000).toFixed(1)} s`;
     modelNote = ` Kept held: ${reason}.`;
   }
+  logEvent({ ...entry, outcome: 'held', reason });
   const release = unowned
     ? 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
       'paste you the part you need.'
@@ -216,8 +244,8 @@ async function gmailCheck(input) {
       'they paste you the part you need.';
   const notice =
     `[${NAME}: this Gmail result was held because ${where} mentions a password. You did not see ` +
-    `its contents. ${loading ? 'The local model that screens these emails was still loading: ' +
-      'make the same read once more in a few seconds, which may let it through. If it is held again, ' : ''}` +
+    `its contents. ${timedOut ? 'The local model that screens these emails did not answer in time (it may ' +
+      'have been loading): make the same read once more in a few seconds, which may let it through. If it is held again, ' : ''}` +
     `Ask the user to check that email. ${release} Do not open these emails another ` +
     `way (browser, download, another tool) to get around the hold.]`;
   // Keep the response's shape: the first text slot carries the notice, the rest are emptied.
@@ -229,7 +257,7 @@ async function gmailCheck(input) {
   }
   return {
     hold: {
-      systemMessage: `${NAME}: held a ${input.tool_name.split('__').pop()} result that mentions a password (${where}).${modelNote}`,
+      systemMessage: `${NAME}: held a ${tool} result that mentions a password (${where}).${modelNote}`,
       hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: box.root, additionalContext: notice },
     },
   };
