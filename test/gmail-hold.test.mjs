@@ -16,7 +16,7 @@ const LOG = path.join(DIR, 'gmail.jsonl');
 function run(mode, input, env = {}) {
   const p = spawnSync(process.execPath, [HOOK, mode], {
     input: JSON.stringify(input), encoding: 'utf8',
-    env: { ...process.env, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_CONFIG: path.join(DIR, 'no-config.json'), SECRET_GUARD_LOG: LOG, ...env },
+    env: { ...process.env, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_CONFIG: path.join(DIR, 'no-config.json'), SECRET_GUARD_LOG: LOG, SECRET_GUARD_HELD_DIR: path.join(DIR, 'held'), ...env },
   });
   assert.equal(p.status, 0, p.stderr);
   return { raw: p.stdout, json: p.stdout ? JSON.parse(p.stdout) : null };

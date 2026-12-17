@@ -48,7 +48,7 @@ backstop, not a fence. See [Limits](#limits).
        ],
        "PreToolUse": [
          {
-           "matcher": "^(Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|mcp__.*)$",
+           "matcher": "^(Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|WebFetch|mcp__.*)$",
            "hooks": [{ "type": "command", "command": "node /path/to/claude-secret-guard/src/hook.mjs pre", "timeout": 15 }]
          }
        ],
@@ -128,6 +128,40 @@ sets another path; you can also edit it by hand) and tells Claude to make the re
   way, but a browser read of mail.google.com isn't checked.
 - "Passcode:" (meeting invites) and "credentials" (security alerts) don't trigger it. Over
   ~2,300 past Gmail reads, about 12% would have been held.
+
+**Optional: a review page for held emails.** Links in a chat notice are easy to miss (with
+Claude Code's focus mode on, tool output isn't shown at all). If you run a local page that
+lists held emails (the guard doesn't ship one; `src/held.mjs` has what a page needs:
+`listHeld`, `release`, `undoRelease`, `dismiss`, `restore`), name it in the config file (see
+the local model below for where that is):
+
+```json
+{ "heldPage": "http://localhost:5188/held" }
+```
+
+- Each held email is then saved on this machine, so the page can show it: its subject, date,
+  sender and recipients, its text as the guard read it, and its link, in
+  `~/.config/claude-secret-guard/held/<id>.json` (folder 0700, files 0600;
+  `SECRET_GUARD_HELD_DIR` sets another folder). A saved email is deleted when it's let through
+  (from the page or with `allow-email`), or a later read the local model lets through, and 14
+  days after it was last held; the sender, date and subject stay for the page's history. A hold
+  that can't be released by id (part of the result belongs to no email) isn't saved or listed.
+  Nothing is saved without `heldPage`.
+- The notice shrinks to one line: "2 emails held, review at http://localhost:5188/held".
+  Claude is told to pass that line on, never to open the page or its API itself, and to make
+  the read again once you've let the emails through. The release line still works, and the
+  page can show it.
+- A release from the page works in any session, not only the one that held the email: it's
+  you clicking, not a prompt.
+- The `pre` hook denies Read, Grep, Glob, Edit, Write and shell commands that name the saved
+  emails' folder, Grep and Glob from any folder above it (so a search of `~` with no path,
+  in a session started there, is denied: give it a narrower path), and shell commands,
+  browser tools and WebFetch that open the page or its API on a loopback address or a port
+  (`localhost:5188/held`, `127.0.0.1:5188/held`, `…/api/held`). Like the allow-file checks, these catch the plain ways, not a determined
+  workaround: Claude is told never to press the page's Allow button, but nothing stops a
+  script that builds the URL, and a browser tab you already have open on the page can be
+  read by a browser tool. For Read, Grep, Glob and WebFetch the hook's `PreToolUse` matcher
+  must include them (it does in the install block above).
 
 **Optional: a local model second-checks held emails.** Most holds are emails that only talk
 about passwords ("anyone with a weak password should change it"). If you run a model on your
@@ -317,7 +351,9 @@ all, so Claude Code has nothing to apply.
 - **PreToolUse** (`hook.mjs pre`) denies a call that would add a placeholder: for Edit and
   MultiEdit, one in `new_string` that its `old_string` doesn't hold; for Write, one the file
   doesn't already hold; for NotebookEdit, Bash, PowerShell and MCP tools, any at all. Files that legitimately
-  contain placeholder text (like this README) can still be edited.
+  contain placeholder text (like this README) can still be edited. It also denies the plain
+  ways around a Gmail hold (the allow file, the guard's config, saved held emails, the review
+  page; see above). Read, Grep, Glob and WebFetch are in its matcher only for those checks.
 - **SessionStart** (`hook.mjs session`) warns when gitleaks is missing.
 
 gitleaks runs with its working directory set to this repo's `src/`, so a
@@ -337,12 +373,14 @@ Warnings and messages name secret types only.
 **The Gmail log.** Each Gmail read that mentions a password adds one line (JSON) to
 `~/Library/Logs/claude-secret-guard/gmail.jsonl` on macOS, or
 `$XDG_STATE_HOME/claude-secret-guard/gmail.jsonl` (default `~/.local/state`) elsewhere:
-the time, the session, the tool, the email ids held and allowed, what happened (`held`,
-`passed`, `blanked`, `allowed`, or `released` when the user sent `allow-email`), the reason it was held, and, with a local model, how much
+the time, the session and its project folder, the tool, the email ids held and allowed, what happened (`held`,
+`passed`, `blanked`, `allowed`, or `released` when the user sent `allow-email` or pressed
+Allow on the review page; the page also logs `unreleased`, `dismissed` and `restored`), the reason it was held, and, with a local model, how much
 text it was sent and how long each read took and what it found. It never holds email text or
 a credential. Reads that don't mention a password aren't logged. Over 1 MB, the file moves
 to `gmail.jsonl.1` (replacing the older one). `SECRET_GUARD_LOG` sets another file, or `off`
-turns it off. Nothing else is written to disk.
+turns it off. Nothing else is written to disk, except held emails when `heldPage` is set
+(above).
 
 ```bash
 tail -5 ~/Library/Logs/claude-secret-guard/gmail.jsonl | jq -c '{time, outcome, reason, model}'

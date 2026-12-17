@@ -45,7 +45,7 @@ const local = (extra = {}) => ({ localModel: { url: `http://127.0.0.1:${port}/v1
 function run(mode, input) {
   return new Promise((ok, fail) => {
     const p = spawn(process.execPath, [HOOK, mode], {
-      env: { ...process.env, SECRET_GUARD_CONFIG: CONFIG, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_LOG: LOG },
+      env: { ...process.env, SECRET_GUARD_CONFIG: CONFIG, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_LOG: LOG, SECRET_GUARD_HELD_DIR: path.join(DIR, 'held') },
     });
     let out = '', err = '';
     p.stdout.on('data', (c) => { out += c; });
@@ -276,6 +276,23 @@ test('a model that does not answer in time keeps it held', () => fresh(local({ t
   assert.ok(held(r));
   assert.match(r.json.systemMessage, /timed out/);
   assert.ok(Date.now() - started < 5000);
+}));
+
+test('a later read the model lets through deletes the text an earlier hold saved', () => fresh({ ...local({ timeoutMs: 300 }), heldPage: 'http://localhost:5188/held' }, async () => {
+  const saved = path.join(DIR, 'held', `${M}.json`);
+  // Passed (no credential), then blanked (names it, and the second read finds none left).
+  let n = 0;
+  const blanks = () => (n++ === 0 ? { contains_credential: true, credentials: ['Hunter22x'] } : { contains_credential: false, credentials: [] });
+  for (const then of [() => ({ contains_credential: false }), blanks]) {
+    answer = () => 'hang';
+    assert.ok(held(await post(message(M, 'the password is Hunter22x'))));
+    assert.match(fs.readFileSync(saved, 'utf8'), /Hunter22x/);
+    answer = then;
+    assert.ok(!held(await post(message(M, 'the password is Hunter22x'))));
+    const kept = JSON.parse(fs.readFileSync(saved, 'utf8'));
+    assert.equal(kept.text, undefined);
+    assert.ok(!JSON.stringify(kept).includes('Hunter22x'));
+  }
 }));
 
 test('a value right after "password:" is blanked out even when the model says there is nothing', () => fresh(local(), async () => {

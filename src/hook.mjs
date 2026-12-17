@@ -7,8 +7,9 @@
 //   node hook.mjs prompt   UserPromptSubmit: block a prompt that contains a secret, or
 //                          @-mentions a file that does; "allow-email <id>" releases a hold
 //   node hook.mjs pre      PreToolUse: deny edits and commands that would write a placeholder,
-//                          touch the Gmail allow file or the guard's config, or pass on the
-//                          release phrase
+//                          touch the Gmail allow file or the guard's config, read the saved
+//                          held emails (held.mjs), open the held-email review page, or pass
+//                          on the release phrase
 //   node hook.mjs session  SessionStart: warn when gitleaks is missing
 //
 // Reads the hook's JSON from stdin and prints the hook's JSON answer on stdout.
@@ -21,6 +22,10 @@ import path from 'node:path';
 import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
 import { CONFIG_FILE, blankOut, localModelConfig, recheckText, screenText, spellings, wake } from './local-model.mjs';
 import { heldIn, logEvent } from './log.mjs';
+import {
+  ALLOW_FILE, GMAIL_META_KEYS, GMAIL_URL_RE, HELD_DIR, ID_RE, PASSWORD_RE,
+  addToAllowList, allowedIds, emailRecords, forget, heldPage, readSmallFile, saveHeld,
+} from './held.mjs';
 
 const NAME = 'secret-guard';
 
@@ -52,11 +57,8 @@ function stringSlots(root) {
 // with the email ids instead, and the user checks the email. Calendar-style "Passcode:"
 // lines are left alone on purpose; they'd hold most meeting invites. So is "credentials":
 // it would have held 41 more of ~2,300 past Gmail reads, nearly all security alerts.
+// What counts as a mention is PASSWORD_RE (held.mjs, shared with the review page).
 const GMAIL_READ_RE = /^mcp__.*gmail.*__(?:search|get|list|download|read|fetch|batch)_/i;
-const PASSWORD_RE = /pass(?:word|wd)|\bpwd\b|\bpw\s*[:=]|\bpass\s*[:=]|\blog-?in\s*(?:is\b|[:=])/i;
-const ALLOW_FILE = process.env.SECRET_GUARD_GMAIL_ALLOW
-  || path.join(os.homedir(), '.config', 'claude-secret-guard', 'gmail-allow.txt');
-const ID_RE = /^[0-9A-Za-z_-]{6,64}$/;
 // The user lets held emails through by sending "allow-email <id> …" as a prompt (see
 // allowFromPrompt). It only releases ids this same session held, so Claude can't start a
 // new session (`claude -p`) to send it, and the pre hook denies shell commands that hold the
@@ -66,10 +68,6 @@ const ALLOW_PROMPT_RE = /^\s*allow-email((?:[\s,]+[0-9A-Za-z_-]{6,64})+)[\s,]*$/
 // The line with an id in it (an id has a digit), in a shell command. Mentions of the phrase
 // alone (a grep, a commit message) pass.
 const RELEASE_RE = /allow-email[\s,'"]+(?=[0-9A-Za-z_-]*\d)[0-9A-Za-z_-]{6,64}/i;
-// The connector's own link to an email (its viewUrl), used in the hold notice.
-const GMAIL_URL_RE = /^https:\/\/mail\.google\.com\/[^\s<>"'`]{1,300}$/;
-// Fields the Gmail connector fills in itself (never text from the sender).
-const GMAIL_META_KEYS = new Set(['id', 'threadId', 'messageId', 'historyId', 'internalDate', 'labelIds', 'viewUrl', 'sizeEstimate', 'attachmentIds', 'nextPageToken', 'resultSizeEstimate']);
 // A run this long is encoded data (base64 and the like) that the model can't read.
 const ENCODED_RE = /[A-Za-z0-9+/_-]{400,}/;
 
@@ -170,11 +168,6 @@ function stillThere(slots, values) {
   return left;
 }
 
-function allowedIds() {
-  const read = readSmallFile(ALLOW_FILE);
-  return new Set((read?.text || '').split(/\s+/).filter(Boolean));
-}
-
 /** Holds a Gmail read that mentions a password. Returns { hold } (the hook answer), or
  *  { note } (a message for the user) when the read goes on to normal scanning, or null. */
 async function gmailCheck(input) {
@@ -187,8 +180,9 @@ async function gmailCheck(input) {
   const allow = allowedIds();
   const held = owners.filter((id) => !allow.has(id));
   const tool = (input.tool_name || '').split('__').pop();
-  // What the log records (log.mjs): ids, sizes, timings and reasons, never email text.
-  const entry = { session: input.session_id, tool, held, allowed: owners.filter((id) => allow.has(id)) };
+  // What the log records (log.mjs): ids, sizes, timings and reasons, never email text. The
+  // project folder lets the review page give the resume command of the session that held it.
+  const entry = { session: input.session_id, cwd: input.cwd, tool, held, allowed: owners.filter((id) => allow.has(id)) };
   if (!unowned && owners.length && !held.length) {
     logEvent({ ...entry, outcome: 'allowed' });
     return null;
@@ -227,6 +221,8 @@ async function gmailCheck(input) {
     const mention = `${where} mention${held.length > 1 ? '' : 's'} a password`;
     if (r.cleared) {
       logEvent({ ...entry, outcome: 'passed' });
+      forget(held); // an earlier hold's saved text, now let through
+
       return { note: `${NAME}: ${mention}, but the local model found no credential, so it was passed on.` };
     }
     reason = r.reason;
@@ -240,6 +236,7 @@ async function gmailCheck(input) {
           : await timed('second read', () => recheckText(cfg, textFor(after), deadline));
       if (check.cleared) {
         logEvent({ ...entry, outcome: 'blanked', blanked: n });
+        forget(held); // the saved text still has the credential the model blanked out
         return {
           note: `${NAME}: ${mention}; the local model found ${n === 1 ? 'a credential' : `${n} credentials`} and blanked ${n === 1 ? 'it' : 'them'} out, so the rest was passed on.`,
           redacted: { box, slots, n },
@@ -251,16 +248,26 @@ async function gmailCheck(input) {
     if (timedOut) reason += ` after ${(reads.reduce((s, x) => s + x.ms, 0) / 1000).toFixed(1)} s`;
     modelNote = ` Kept held: ${reason}.`;
   }
-  logEvent({ ...entry, outcome: 'held', reason });
   const releasable = !unowned && held.length > 0;
+  // A hold that can't be released by id is marked, so the review page leaves it out.
+  logEvent({ ...entry, outcome: 'held', reason, ...(releasable ? {} : { releasable: false }) });
+  // With a review page configured, the held emails are saved for it and the notice is one line
+  // that points there; without one (or if saving fails), it carries links and the release line.
+  const page = releasable ? heldPage() : null;
+  const saved = page && saveHeld(emailRecords(texts, held, mentions.linkOf), { session: input.session_id, cwd: input.cwd });
+  const pageLine = `${held.length} email${held.length > 1 ? 's' : ''} held, review at ${page}`;
   const links = held.map(mentions.linkOf).join(' ');
   const allowLine = `${ALLOW_CMD} ${held.join(' ')}`;
-  const release = releasable
-    ? `Give the user ${held.length > 1 ? 'these links' : 'this link'} to check it: ${links} . Once they have, ` +
-      `only the user can let it through, by sending "${allowLine}" as their next message (you cannot), ` +
-      'or they paste you the part you need. Give them that exact line to copy.'
-    : 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
-      'paste you the part you need.';
+  const release = saved
+    ? `In your final reply, tell the user in one line: "${pageLine}". Only the user lets held emails through, ` +
+      'on that page: never open that page or its API, or press its buttons, yourself (browser, curl or any ' +
+      'other way). Once they have, make the same read again.'
+    : releasable
+      ? `Give the user ${held.length > 1 ? 'these links' : 'this link'} to check it: ${links} . Once they have, ` +
+        `only the user can let it through, by sending "${allowLine}" as their next message (you cannot), ` +
+        'or they paste you the part you need. Give them that exact line to copy.'
+      : 'Part of this result is not tied to an email id, so it cannot be released by id: ask the user to ' +
+        'paste you the part you need.';
   const notice =
     `[${NAME}: this Gmail result was held because ${where} mentions a password. You did not see ` +
     `its contents. ${timedOut ? 'The local model that screens these emails did not answer in time (it may ' +
@@ -279,32 +286,78 @@ async function gmailCheck(input) {
   }
   return {
     hold: {
-      systemMessage: `${NAME}: held a ${tool} result that mentions a password (${where}).${modelNote}${userHow}`,
+      systemMessage: saved
+        ? `${NAME}: ${pageLine}${cfg.warning ? ` (${cfg.warning})` : ''}`
+        : `${NAME}: held a ${tool} result that mentions a password (${where}).${modelNote}${userHow}`,
       hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: box.root, additionalContext: notice },
     },
   };
 }
 
+/** The review page and its API as a tool input might spell them: `/api/held` after a host or
+ *  port, or the configured page URL with or without its scheme. */
+function namesHeldPage(s) {
+  if (/(?:\/\/|localhost|127\.0\.0\.1|\[::1\]|:\d{2,5})[^\s'"`]{0,200}\/api\/held/i.test(s)) return true;
+  // The page on a loopback host or any host with a port, however spelled (127.0.0.1, [::1],
+  // a LAN name, //held).
+  if (/(?:localhost|127\.\d+\.\d+\.\d+|\[[0-9a-f:.]*\]|:\d{2,5})(?:\/[^\s'"`/]*){0,10}?\/+held(?![\w.-])/i.test(s)) return true;
+  const page = heldPage();
+  if (!page) return false;
+  const u = new URL(page);
+  const at = u.host + u.pathname.replace(/\/+$/, '');
+  for (let i = s.indexOf(at); i >= 0; i = s.indexOf(at, i + 1)) if (!/[\w.-]/.test(s[i + at.length] || '')) return true;
+  return false;
+}
+
 /** Why this tool call is denied as a way around the Gmail hold, or null. Only the user
  *  changes the allow file and the guard's config (which can turn on the local-model
- *  release). Best effort: it catches the plain ways, not a determined workaround. */
+ *  release), reads the saved held emails, and uses the review page. Best effort: it catches
+ *  the plain ways, not a determined workaround. */
 function guardBypass(tool, ti, cwd) {
   const defaultDir = path.join(os.homedir(), '.config', 'claude-secret-guard');
   const files = [ALLOW_FILE, CONFIG_FILE].map((f) => path.resolve(f));
   const dirs = [defaultDir, ...files.map((f) => path.dirname(f))];
+  const resolve = (p) => {
+    const abs = path.resolve(cwd || '.', p.replace(/^~(?=\/|$)/, os.homedir()));
+    let real = abs;
+    try { real = fs.realpathSync(abs); } catch {
+      try { real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { /* new folder */ }
+    }
+    return [abs, real];
+  };
+  // The saved held emails: nothing inside that folder, however it's reached.
+  let heldReal = HELD_DIR;
+  try { heldReal = fs.realpathSync(HELD_DIR); } catch { /* not made yet */ }
+  const within = (x, dir) => x === dir || x.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+  const inHeld = (p) => resolve(p).some((x) => within(x, HELD_DIR) || within(x, heldReal));
+  if (/^(Read|Grep|Glob)$/.test(tool)) {
+    if (tool === 'Read') return typeof ti.file_path === 'string' && ti.file_path && inHeld(ti.file_path) ? 'files' : null;
+    // A search reaches the folder from inside the guard's config folder, or from any folder
+    // above it (a search of ~ or / walks into it too).
+    const roots = [HELD_DIR, heldReal, defaultDir];
+    const reaches = (p) => resolve(p).some((x) => roots.some((r) => within(x, r) || within(r, x)));
+    // A Glob pattern is checked by its fixed part, before the first wildcard.
+    const fixed = (p) => (typeof p === 'string' ? p.split(/[*?[{]/)[0] : '') || null;
+    const targets = [ti.path || cwd, tool === 'Glob' ? fixed(ti.pattern) : null].filter((t) => typeof t === 'string' && t);
+    return targets.some((t) => reaches(t) || /claude-secret-guard\/held(?:\/|$)/.test(t)) ? 'files' : null;
+  }
   if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) {
     const target = ti.file_path || ti.notebook_path;
     if (typeof target !== 'string' || !target) return null;
     if (target.includes('gmail-allow')) return 'files';
+    if (inHeld(target)) return 'files';
     const abs = path.resolve(cwd || '.', target.replace(/^~(?=\/)/, os.homedir()));
     let real = abs;
     try { real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { /* new folder */ }
     return files.includes(abs) || files.includes(real) || dirs.includes(path.dirname(real)) ? 'files' : null;
   }
+  if (tool === 'WebFetch') return typeof ti.url === 'string' && namesHeldPage(ti.url) ? 'page' : null;
+  if (tool.startsWith('mcp__')) return stringSlots(ti).slots.some(([o, k]) => namesHeldPage(o[k])) ? 'page' : null;
   if (!/^(Bash|PowerShell)$/.test(tool) || typeof ti.command !== 'string') return null;
   const c = ti.command;
   if (RELEASE_RE.test(c)) return 'release';
-  if (/gmail-allow|SECRET_GUARD_/.test(c) || files.some((f) => c.includes(f))) return 'files';
+  if (namesHeldPage(c)) return 'page';
+  if (/gmail-allow|SECRET_GUARD_/.test(c) || [...files, HELD_DIR].some((f) => c.includes(f))) return 'files';
   // The default folder, however the path is spelled (~/.config/…, cd ~/.config && cd …).
   if (/claude-secret-guard/.test(c) && /\.config|XDG_CONFIG/.test(c)) return 'files';
   // A stand-in "model" on the configured port could answer "no credential" to everything.
@@ -342,19 +395,6 @@ async function postToolUse(input) {
   };
 }
 
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
-
-/** A regular file's text, or null (missing, not a file, too big). Never opens FIFOs or
- *  devices, which would block. */
-function readSmallFile(file) {
-  try {
-    const st = fs.statSync(file);
-    if (!st.isFile()) return null;
-    if (st.size > MAX_FILE_BYTES) return { tooBig: true };
-    return { text: fs.readFileSync(file, 'utf8') };
-  } catch { return null; }
-}
-
 /** Files named with @ in the prompt. Claude Code attaches their contents directly,
  *  without any tool call, so PostToolUse never sees them. */
 function mentionedFiles(prompt, cwd) {
@@ -384,17 +424,12 @@ function allowFromPrompt(input) {
   if (!ids.every((id) => heldHere.has(id))) {
     return { note: `${NAME}: nothing was added to the Gmail allow list: ${ALLOW_CMD} only lets through emails held in this same session.` };
   }
-  const have = allowedIds();
-  const add = ids.filter((id) => !have.has(id));
   try {
-    if (add.length) {
-      fs.mkdirSync(path.dirname(ALLOW_FILE), { recursive: true });
-      const text = readSmallFile(ALLOW_FILE)?.text || '';
-      fs.appendFileSync(ALLOW_FILE, (text && !text.endsWith('\n') ? '\n' : '') + add.join('\n') + '\n');
-    }
+    addToAllowList(ids);
   } catch (e) {
     return { answer: { systemMessage: `${NAME}: could not write the Gmail allow list (${e?.code || e?.name || 'error'}).` } };
   }
+  try { forget(ids); } catch { /* the saved copy expires on its own */ }
   logEvent({ session: input.session_id, tool: 'prompt', held: [], allowed: ids, outcome: 'released' });
   const what = `email id${ids.length > 1 ? 's' : ''} ${ids.join(', ')}`;
   return {
@@ -501,11 +536,17 @@ function preToolUse(input) {
           : bypass === 'release'
             ? `${NAME}: this command holds a Gmail release line (${ALLOW_CMD} and an id). Only the user ` +
               `releases a held email, by sending that line themselves in this session.`
-            : `${NAME}: only the user lets held Gmail through and edits the guard's config. Ask them to ` +
-              `check the held email and send "${ALLOW_CMD} <id>" themselves, or to paste you the part you need.`,
+            : bypass === 'page'
+              ? `${NAME}: only the user opens the held-email review page and its API, and lets held Gmail ` +
+                `through there. Ask them to review it at ${heldPage() || 'the page'} themselves, or to paste you the part you need.`
+              : `${NAME}: only the user reads saved held emails, lets held Gmail through and edits the guard's ` +
+                `config. Ask them to ${heldPage() ? `review the held email at ${heldPage()}` : `check the held email and send "${ALLOW_CMD} <id>"`} ` +
+                'themselves, or to paste you the part you need.',
       },
     };
   }
+  // Read, Grep, Glob and WebFetch are hooked only for the checks above: they write nothing.
+  if (/^(Read|Grep|Glob|WebFetch)$/.test(tool)) return null;
   if (placeholdersAdded(tool, ti, input.cwd) <= 0) return null;
   return {
     hookSpecificOutput: {

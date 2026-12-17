@@ -15,7 +15,7 @@ const P = placeholder('github-token');
 
 function run(mode, input) {
   // No local-model config, whatever this machine has set up (see local-model.test.mjs).
-  const env = { ...process.env, SECRET_GUARD_CONFIG: path.join(os.tmpdir(), 'sg-no-config.json'), SECRET_GUARD_LOG: 'off' };
+  const env = { ...process.env, SECRET_GUARD_CONFIG: path.join(os.tmpdir(), 'sg-no-config.json'), SECRET_GUARD_LOG: 'off', SECRET_GUARD_HELD_DIR: path.join(os.tmpdir(), 'sg-no-held') };
   const p = spawnSync(process.execPath, [HOOK, mode], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env });
   assert.equal(p.status, 0, p.stderr);
   return { raw: p.stdout, json: p.stdout ? JSON.parse(p.stdout) : null };
