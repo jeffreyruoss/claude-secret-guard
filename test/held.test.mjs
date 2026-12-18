@@ -271,6 +271,16 @@ test('held: Read, Grep, Glob and WebFetch are not checked for placeholders', () 
   assert.ok(denied(pre('Bash', { command: `echo ${ph('api-key')} > key.txt` })), 'Bash still is');
 });
 
+test('held: the page says why held emails can\'t be saved', () => {
+  reset();
+  assert.equal(held.listHeld().storeError, null, 'no folder yet: it is made on the first hold');
+  fs.writeFileSync(HELD, 'x');
+  const r = post(thread());
+  assert.match(r.json.systemMessage, /allow-email/, 'the notice falls back to the release line');
+  assert.match(held.listHeld().storeError, /is a file, not a folder/);
+  reset();
+});
+
 test('held: a hold that cannot be released by id is left off the page', () => {
   reset();
   const resp = JSON.stringify([{ id: M, subject: 'Portal access', plaintextBody: `password ${SECRET}` }, `the password is ${SECRET}`]);

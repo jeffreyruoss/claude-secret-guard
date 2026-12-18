@@ -318,7 +318,20 @@ export function listHeld(now = Date.now()) {
   // with no saved text was held before that (or its text expired): it's listed, but not counted.
   const saving = !!heldPage();
   const pending = items.filter((i) => i.status === 'held' && (!saving || i.email?.text)).length;
-  return { items, pending, saving, keepDays: KEEP_DAYS, log: LOG_FILE !== 'off' };
+  return { items, pending, saving, storeError: saving ? storeError() : null, keepDays: KEEP_DAYS, log: LOG_FILE !== 'off' };
+}
+
+/** Why held emails can't be saved, or null. saveHeld fails quietly (the notice falls back to
+ *  links), so the page says why. */
+function storeError() {
+  try {
+    if (!fs.statSync(HELD_DIR).isDirectory()) return `${HELD_DIR} is a file, not a folder (delete it and the guard makes the folder)`;
+    fs.accessSync(HELD_DIR, fs.constants.W_OK);
+  } catch (e) {
+    if (e.code === 'ENOENT') return null; // made on the first hold
+    return `${HELD_DIR} can't be written (${e.code})`;
+  }
+  return null;
 }
 
 export class NotHeld extends Error {}
