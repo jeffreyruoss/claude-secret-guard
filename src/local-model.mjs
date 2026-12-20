@@ -198,6 +198,28 @@ export async function recheckText(cfg, text, signal) {
   return { cleared: true };
 }
 
+/** The text with long lines kept only the first time they appear (compared without leading
+ *  spaces or ">" quote marks, and with runs of spaces as one), so quoted replies that repeat
+ *  earlier emails don't push a thread past maxChars. Every line removed is still there, word
+ *  for word, where it first appeared. Short lines (labels, values, sign-offs), lines that
+ *  mention a password, PIN, login or code, and the line after one are always kept, so the
+ *  model sees each value next to its label. `label` matches a field name in front of a line
+ *  that is left out of the comparison. */
+export function dropRepeats(text, label = null) {
+  const seen = new Set();
+  const kept = [];
+  let keepNext = false;
+  for (const line of text.split('\n')) {
+    const key = (label ? line.replace(label, '') : line).replace(/^[\s>]+/, '').replace(/\s+/g, ' ').trimEnd();
+    const cue = /pass|pwd|\bpw\b|\bpin\b|log-?in|code|user/i.test(key);
+    if (!cue && !keepNext && key.length >= 40 && seen.has(key)) continue;
+    seen.add(key);
+    keepNext = cue;
+    kept.push(line);
+  }
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
 const htmlEscape = (v) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 /** A value as written, and as it would look in an HTML body or a link. */

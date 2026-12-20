@@ -229,6 +229,12 @@ more.
 - The model reads the text of every email in the result that isn't on the allow list, in one
   request, so a password sent in a separate email ("sending it next") is judged with the email
   that mentions it, and a credential found in one email is blanked out wherever it appears.
+  When that is longer than `maxChars` (a big search), it reads only the held emails' threads
+  (plus any email whose thread isn't known): the other threads don't mention a password, so
+  each would pass on its own anyway. A long line repeated in a quoted reply is sent once
+  (short lines, lines that mention a password, PIN, login or code, and the line after one are
+  always kept). On 252 past reads, 73% of what reaches the model fits in 6000 characters, up
+  from 50%.
 - A value that follows "password:", "password for the portal:", "password is", "will be",
   "login -", "PIN =" and the like (a value with a digit or symbol) is always blanked out to
   the end of its line, and its first word wherever else it appears, whatever the model says.

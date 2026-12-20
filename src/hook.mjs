@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PLACEHOLDER_RE, countPlaceholders, describeCounts, findGitleaks, redactStrings } from './detect.mjs';
-import { CONFIG_FILE, blankOut, localModelConfig, recheckText, screenText, spellings, wake } from './local-model.mjs';
+import { CONFIG_FILE, blankOut, dropRepeats, localModelConfig, recheckText, screenText, spellings, wake } from './local-model.mjs';
 import { heldIn, logEvent } from './log.mjs';
 import {
   ALLOW_FILE, GMAIL_META_KEYS, GMAIL_URL_RE, HELD_DIR, ID_RE, PASSWORD_RE,
@@ -70,29 +70,37 @@ const ALLOW_PROMPT_RE = /^\s*allow-email((?:[\s,]+[0-9A-Za-z_-]{6,64})+)[\s,]*$/
 const RELEASE_RE = /allow-email[\s,'"]+(?=[0-9A-Za-z_-]*\d)[0-9A-Za-z_-]{6,64}/i;
 // A run this long is encoded data (base64 and the like) that the model can't read.
 const ENCODED_RE = /[A-Za-z0-9+/_-]{400,}/;
+// The field name in front of an email body's first line, left out when lines are compared
+// (dropRepeats), so that line still matches its quoted copy in a reply.
+const BODY_LABEL = /^(?:plaintextBody|htmlBody|body|snippet|text|content): /;
 
 /** Who each password mention belongs to: the innermost JSON object with an id around it.
  *  A message ({id, threadId}, or a draft's {messageId}) owns its own fields, so allowing a
  *  thread never releases a message in it, including replies that arrive later. A thread
  *  ({id} alone) owns only its own fields, such as a snippet. A mention in plain text, or in
  *  JSON with no id around it, belongs to no email: `unowned`, which no allow entry releases.
- *  `textOf` maps each id to all the text it owns, `ids` lists every id that owns text and
- *  `free` is the text no id owns, for the optional local-model check: a release passes all
- *  of it on. `encoded` says some of that text is encoded data the model can't read. */
+ *  For the optional local model: `textOf(id)` is all the text an id owns ("field: value"
+ *  lines), `ids` lists every id
+ *  that owns text, `groupOf(id)` is the conversation (thread) it belongs to, `free` is the
+ *  text no id owns, and `encoded(id)` / `freeEncoded` say some of that text is encoded data
+ *  the model can't read. */
 function mentionOwners(texts) {
   const owners = new Set();
-  const parts = new Map();
+  const parts = new Map(); // id → [[field, text]]
   const urls = new Map();
+  const groups = new Map(); // id → its thread's id
+  const known = new Set(); // ids whose thread is known for sure
+  const encodedIds = new Set();
   const free = [];
   let unowned = false;
-  let encoded = false;
+  let freeEncoded = false;
   for (const text of texts) {
     let root;
     try { root = JSON.parse(text); } catch { root = undefined; }
     if (!root || typeof root !== 'object') {
       if (PASSWORD_RE.test(text)) unowned = true;
-      free.push(text);
-      if (ENCODED_RE.test(text)) encoded = true;
+      free.push(['', text]);
+      if (ENCODED_RE.test(text)) freeEncoded = true;
       continue;
     }
     const stack = [[root, null, '']];
@@ -102,13 +110,12 @@ function mentionOwners(texts) {
         // The text the model reads, labeled by field. Gmail's own ids and links are left out:
         // a model asked to look for tokens takes their hex for one.
         if (!GMAIL_META_KEYS.has(key)) {
-          const line = key ? `${key}: ${node}` : node;
-          if (!owner) free.push(line);
+          if (!owner) free.push([key, node]);
           else {
             if (!parts.has(owner)) parts.set(owner, []);
-            parts.get(owner).push(line);
+            parts.get(owner).push([key, node]);
           }
-          if (ENCODED_RE.test(node)) encoded = true;
+          if (ENCODED_RE.test(node)) { if (owner) encodedIds.add(owner); else freeEncoded = true; }
         }
         if (PASSWORD_RE.test(node)) { if (owner) owners.add(owner); else unowned = true; }
       } else if (Array.isArray(node)) {
@@ -118,14 +125,29 @@ function mentionOwners(texts) {
         const own = node.messageId ?? node.id;
         const id = typeof own === 'string' && ID_RE.test(own) ? own : owner;
         if (id !== owner && !urls.has(id) && typeof node.viewUrl === 'string' && GMAIL_URL_RE.test(node.viewUrl)) urls.set(id, node.viewUrl);
+        // A message names its thread; a thread, or anything nested in one, belongs to it.
+        // An object is a thread if it lists messages or sits in a "threads" list. A message with
+        // no thread named anywhere is related to every thread (see gmailCheck).
+        if (id && !groups.has(id)) {
+          const thread = typeof node.threadId === 'string' && ID_RE.test(node.threadId) ? node.threadId : null;
+          const isThread = Array.isArray(node.messages) || typeof node.messageCount === 'number' || key === 'threads';
+          const parent = owner && id !== owner ? owner : null;
+          groups.set(id, thread || (parent ? groups.get(parent) : null) || id);
+          if (thread || isThread || (parent && known.has(parent))) known.add(id);
+        }
         const entries = Object.entries(node);
         for (let i = entries.length - 1; i >= 0; i--) stack.push([entries[i][1], id, entries[i][0]]);
       }
     }
   }
-  const textOf = (id) => (parts.get(id) || []).join('\n');
+  const lines = (list) => list.map(([k, v]) => (k ? `${k}: ${v}` : v)).join('\n');
+  const textOf = (id) => lines(parts.get(id) || []);
   const linkOf = (id) => urls.get(id) || `https://mail.google.com/mail/u/0/#all/${id}`;
-  return { owners: [...owners], unowned, textOf, linkOf, ids: [...parts.keys()], free: free.join('\n'), encoded };
+  return {
+    owners: [...owners], unowned, textOf, linkOf, ids: [...parts.keys()],
+    groupOf: (id) => groups.get(id) || id, knownThread: (id) => known.has(id), free: () => lines(free),
+    encoded: (id) => encodedIds.has(id), freeEncoded,
+  };
 }
 
 /** Calls fn(string, key) on every string in a slot (its JSON leaves when it is JSON, else the
@@ -188,24 +210,36 @@ async function gmailCheck(input) {
     return null;
   }
   const where = held.length ? `email id${held.length > 1 ? 's' : ''} ${held.join(', ')}` : 'an email in this result';
+  const mention = `${where} mention${held.length > 1 ? '' : 's'} a password`;
   // Optional second pass (off unless the user's config names a local model). A release
-  // passes the whole result on, so the model sees the text of every email in it that isn't
-  // allowed, not only the ones that mention a password: a password can sit in another email
-  // ("sending it separately"). A mention with no email id is never sent or released.
+  // passes the whole result on, so the model reads every email in it that isn't allowed, plus
+  // any text no email owns: a password can sit in another email ("sending it separately").
+  // When that is too long for the model, it reads only the held emails' conversations
+  // (threads), where such a password most often is; the other threads (a search) don't
+  // mention a password, so each would pass on its own anyway. An email whose thread isn't
+  // known for sure counts as part of the held threads. Lines repeated in quoted replies are
+  // read once (dropRepeats), so long threads fit more often.
   const cfg = localModelConfig();
+  const threads = new Set(held.map(mentions.groupOf));
+  const inHeld = (m, id) => threads.has(m.groupOf(id)) || !m.knownThread(id);
+  const related = (m) => m.ids.filter((id) => !allow.has(id) && inHeld(m, id));
+  const joined = (m, ids) => dropRepeats([...ids.map((id) => m.textOf(id)), m.free()]
+    .filter(Boolean).join('\n\n-----\n\n'), BODY_LABEL);
+  const textFor = (m) => {
+    // Other threads with encoded data are left out: the model can't read them either way.
+    const all = joined(m, m.ids.filter((id) => !allow.has(id) && (inHeld(m, id) || !m.encoded(id))));
+    return all.length <= cfg.maxChars ? all : joined(m, related(m));
+  };
   let modelNote = cfg.warning ? ` ${NAME}: ${cfg.warning}.` : '';
   let reason = unowned ? 'part of the result is not tied to an email id' : 'it mentions a password';
   let timedOut = false;
   if (!cfg.endpoint) entry.model = cfg.warning ? `off: ${cfg.warning}` : 'off';
   else if (unowned || !held.length) entry.model = 'not asked: part of the result is not tied to an email id';
-  else if (mentions.encoded) {
+  else if (mentions.freeEncoded || related(mentions).some(mentions.encoded)) {
     entry.model = 'not asked: encoded data';
     reason = 'it has encoded data the local model can\'t read';
     modelNote = ` Kept held: ${reason}.`;
   } else {
-    // Every email that isn't allowed, plus any text no email owns: all of it is passed on.
-    const textFor = (m) => [...m.ids.filter((id) => !allow.has(id)).map(m.textOf), m.free]
-      .filter(Boolean).join('\n\n-----\n\n');
     const deadline = AbortSignal.timeout(cfg.timeoutMs); // both reads share it
     // Each read, timed for the log.
     const reads = entry.model = [];
@@ -218,11 +252,9 @@ async function gmailCheck(input) {
     const text = textFor(mentions);
     entry.chars = text.length;
     const r = await timed('first read', () => screenText(cfg, text, deadline));
-    const mention = `${where} mention${held.length > 1 ? '' : 's'} a password`;
     if (r.cleared) {
       logEvent({ ...entry, outcome: 'passed' });
       forget(held); // an earlier hold's saved text, now let through
-
       return { note: `${NAME}: ${mention}, but the local model found no credential, so it was passed on.` };
     }
     reason = r.reason;

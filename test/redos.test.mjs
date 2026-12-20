@@ -78,3 +78,21 @@ for (const [name, text] of Object.entries(VALUE_CASES)) {
     assert.ok(ms < 500, `${name} took ${ms.toFixed(0)} ms on ${text.length} chars`);
   });
 }
+
+// Repeated quoted lines are dropped before a held Gmail result goes to the local model.
+import { dropRepeats } from '../src/local-model.mjs';
+
+const REPEAT_CASES = {
+  'quoted lines': fill('> the same quoted line that is long enough to count as a repeat\n'),
+  'space runs before blank lines': ' '.repeat(100000) + '\n\n' + fill('x\n'),
+  'labels': fill('plaintextBody: '),
+  'blank lines': fill('\n'),
+};
+for (const [name, text] of Object.entries(REPEAT_CASES)) {
+  test(`linear time, repeated lines: ${name}`, () => {
+    const t = performance.now();
+    dropRepeats(text, /^(?:plaintextBody|htmlBody|body|snippet|text|content): /);
+    const ms = performance.now() - t;
+    assert.ok(ms < 500, `${name} took ${ms.toFixed(0)} ms on ${text.length} chars`);
+  });
+}

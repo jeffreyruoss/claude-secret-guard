@@ -505,3 +505,47 @@ test('Claude cannot start a stand-in model server on the configured port', () =>
     assert.ok(!preDenied({ tool_name: 'Bash', tool_input: { command: 'python3 -m http.server 9931' } }, { SECRET_GUARD_CONFIG: path.join(DIR, 'none.json') }), 'no config, no port check');
   } finally { fs.rmSync(CONFIG, { force: true }); }
 });
+
+test('a search sends the model every email when it fits, so a password sent separately is judged too', () => fresh(local(), async () => {
+  const T2 = '19f0a1b2c3d4e5b1';
+  const search = JSON.stringify({ threads: [
+    { id: T, snippet: TALK },
+    { id: T2, snippet: 'Lunch on Friday? OTHER-THREAD', messages: [{ id: M2, threadId: T2, plaintextBody: 'OTHER-BODY' }] },
+  ] });
+  await post(search, 'mcp__claude_ai_Gmail__search_threads');
+  const sent = requests[0].body.messages[1].content;
+  assert.ok(sent.includes(TALK) && sent.includes('OTHER-THREAD') && sent.includes('OTHER-BODY'));
+}));
+
+test('a search too long for the model sends only the threads that mention a password', () => fresh(local({ maxChars: 1000 }), async () => {
+  const T2 = '19f0a1b2c3d4e5b1';
+  const search = JSON.stringify({ threads: [
+    { id: T, snippet: TALK },
+    { id: T2, snippet: 'OTHER-THREAD', messages: [{ id: M2, threadId: T2, plaintextBody: 'OTHER-BODY '.repeat(150) }] },
+  ] });
+  const r = await post(search, 'mcp__claude_ai_Gmail__search_threads');
+  assert.ok(!held(r));
+  const sent = requests[0].body.messages[1].content;
+  assert.ok(sent.includes(TALK));
+  assert.ok(!sent.includes('OTHER-THREAD') && !sent.includes('OTHER-BODY'));
+}));
+
+const LONG = 'The Bloomerang export is done and the file is in the shared folder for the team.';
+test('every message of a held thread is still sent, and quoted repeats only once', () => fresh(local(), async () => {
+  const thread = JSON.stringify({ id: T, messages: [
+    { id: M, threadId: T, plaintextBody: `${TALK}\n${LONG}` },
+    { id: M2, threadId: T, plaintextBody: `SECOND-MESSAGE\n\nOn Dec 18 Paula wrote:\n> ${LONG}\n> ${TALK}` },
+  ] });
+  await post(thread, 'mcp__claude_ai_Gmail__get_thread');
+  const sent = requests[0].body.messages[1].content;
+  assert.ok(sent.includes('SECOND-MESSAGE'));
+  assert.equal(sent.split(LONG).length - 1, 1);
+  assert.equal(sent.split(TALK).length - 1, 2, 'a line that mentions a password is always kept');
+}));
+
+test('encoded data in another thread does not keep a held thread from the model', () => fresh(local(), async () => {
+  const search = JSON.stringify({ threads: [{ id: T, snippet: TALK }, { id: '19f0a1b2c3d4e5b1', snippet: 'QUJD'.repeat(200) }] });
+  const r = await post(search, 'mcp__claude_ai_Gmail__search_threads');
+  assert.ok(!held(r));
+  assert.equal(requests.length, 1);
+}));
