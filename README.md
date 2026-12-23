@@ -197,7 +197,7 @@ spelled-out password through.
   and use the config above. `--sleep-idle-seconds` unloads the model when idle. Keep
   `--cache-ram 0`: by default llama-server keeps up to 8 GB of past prompts in memory, and
   that cache stays after the model unloads (we saw an idle server still holding ~9 GB). The
-  guard never reuses a prompt, so the cache only costs memory.
+  guard needs only the last prompt, which the server keeps anyway, so the cache only costs memory.
 
 Keep the server running all the time (Ollama does by itself; for llama-server, a login item
 or launchd agent). It costs little while the model is unloaded (~0.5 GB for a 12B in llama-server
@@ -209,7 +209,9 @@ running, the email is simply held as before.
 
 When a Gmail read is about to run, the `pre` hook sends the model a one-token request in the
 background, so a model that unloaded itself starts loading before the result arrives (a cold
-12B took up to ~9 s to load on a busy machine). So each Gmail read loads the model if it is
+12B took up to ~9 s to load on a busy machine). The request holds the check's fixed
+instructions, so a server that keeps its last prompt (llama-server does) has already read
+them when the email arrives (~0.85 s saved per email with a 12B). So each Gmail read loads the model if it is
 asleep, and it stays loaded until it has been idle for the server's idle time. If the model
 still isn't ready in time, the result is held and Claude is told to make the same read once
 more.
@@ -223,9 +225,14 @@ more.
     servers cut text that doesn't fit, often without an error, and the model can't flag a
     password it never saw. Raise it only if your server's context is bigger (llama-server
     `--ctx-size`, Ollama `OLLAMA_CONTEXT_LENGTH`), at about 3 characters per token.
-  - `timeoutMs` (default and most 7000), for both reads together. The hook is stopped at 15 s,
-    and a stopped hook lets the output through untouched, so the model's time is capped to
-    leave room for the normal scan afterwards.
+  - `timeoutMs` (default 7000, at most 40000), for both reads together. 7 s is enough for short
+    emails only: a 12B on an M4 Pro took 5–8 s for one read of 2,000–6,000 characters, and
+    twice that when it found a credential. To raise it, first raise the `PostToolUse` hook's
+    `timeout` in `settings.json` to at least 20 s more than this (60 for 40000). A hook that
+    Claude Code stops lets the output through untouched, and the normal scan still has to run
+    after the model, so the guard reads that `timeout` (in your settings and the project's),
+    uses no more than it allows, and says so at session start when it lowers yours. A hook it
+    can't find there counts as a 15 s one.
 - The model reads the text of every email in the result that isn't on the allow list, in one
   request, so a password sent in a separate email ("sending it next") is judged with the email
   that mentions it, and a credential found in one email is blanked out wherever it appears.

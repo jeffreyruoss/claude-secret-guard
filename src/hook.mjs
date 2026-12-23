@@ -594,12 +594,14 @@ function preToolUse(input) {
 }
 
 function sessionStart() {
-  if (findGitleaks()) return null;
-  return {
-    systemMessage:
+  const { note } = localModelConfig();
+  const messages = [
+    !findGitleaks() &&
       `${NAME}: gitleaks is not installed, so only the built-in patterns run (major cloud and AI ` +
       `provider keys, private keys, SSNs, card numbers). Install it for ~200 more rules: brew install gitleaks`,
-  };
+    note && `${NAME}: ${note}.`,
+  ].filter(Boolean);
+  return messages.length ? { systemMessage: messages.join('\n') } : null;
 }
 
 const HANDLERS = { post: postToolUse, prompt: userPromptSubmit, pre: preToolUse, session: sessionStart };

@@ -45,7 +45,7 @@ const local = (extra = {}) => ({ localModel: { url: `http://127.0.0.1:${port}/v1
 function run(mode, input) {
   return new Promise((ok, fail) => {
     const p = spawn(process.execPath, [HOOK, mode], {
-      env: { ...process.env, SECRET_GUARD_CONFIG: CONFIG, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_LOG: LOG, SECRET_GUARD_HELD_DIR: path.join(DIR, 'held') },
+      env: { ...process.env, CLAUDE_CONFIG_DIR: DIR, CLAUDE_PROJECT_DIR: DIR,SECRET_GUARD_CONFIG: CONFIG, SECRET_GUARD_GMAIL_ALLOW: ALLOW, SECRET_GUARD_LOG: LOG, SECRET_GUARD_HELD_DIR: path.join(DIR, 'held') },
     });
     let out = '', err = '';
     p.stdout.on('data', (c) => { out += c; });
@@ -373,6 +373,16 @@ test('a Gmail read wakes the local model before it runs, and does nothing withou
   for (let i = 0; i < 50 && !requests.length; i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(requests.length, 1);
   assert.equal(requests[0].body.max_tokens, 1);
+  // It carries the first read's instructions, the same up to the random tag at the end, so the
+  // server has them read already.
+  const woke = requests[0].body.messages[0];
+  await post(message(M, TALK));
+  const read = requests[1].body.messages[0];
+  assert.equal(woke.role, 'system');
+  const fixed = read.content.slice(0, read.content.search(/<emails-/));
+  assert.ok(fixed.length > 1000);
+  assert.ok(woke.content.startsWith(fixed));
+  requests.length = 1;
   await pre('mcp__claude_ai_Google_Calendar__list_events');
   setConfig(undefined);
   await pre('mcp__claude_ai_Gmail__get_message');
@@ -416,12 +426,42 @@ test('maxChars lets a server with a bigger context see longer emails', () => fre
   assert.ok(held(await post(message(M, long))), 'the default limit is lower');
 }));
 
-test('timeoutMs is capped so the hook finishes before Claude Code kills it', () => fresh(local({ timeoutMs: 14000 }), async () => {
+// Runs fn with this guard's hook in the settings file at the given timeout.
+async function withHookTimeout(timeout, fn) {
+  const file = path.join(DIR, 'settings.json');
+  fs.writeFileSync(file, JSON.stringify({ hooks: { PostToolUse: [
+    { matcher: '*', hooks: [{ type: 'command', command: 'some-other-hook', timeout: 1 }] },
+    { matcher: '*', hooks: [{ type: 'command', command: `"node" "${HOOK}" post`, timeout }] },
+  ] } }));
+  try { return await fn(); } finally { fs.rmSync(file); }
+}
+const sessionNote = async () => (await run('session', { hook_event_name: 'SessionStart' })).json?.systemMessage ?? '';
+
+test('timeoutMs can be raised when the hook timeout is long enough', () => fresh(local({ timeoutMs: 9000 }), () => withHookTimeout(60, async () => {
+  assert.doesNotMatch(await sessionNote(), /timeoutMs/);
+  answer = () => 'hang';
+  const started = Date.now();
+  assert.ok(held(await post(message(M, TALK))));
+  const took = Date.now() - started;
+  assert.ok(took >= 8500 && took < 12000, `took ${took} ms`);
+})));
+
+test('a raised timeoutMs is not used with a short hook timeout, so the hook finishes before Claude Code kills it', () => fresh(local({ timeoutMs: 40000 }), () => withHookTimeout(15, async () => {
+  assert.match(await sessionNote(), /timeoutMs is 40000, but 7000 is used/);
   answer = () => 'hang';
   const started = Date.now();
   assert.ok(held(await post(message(M, TALK))));
   const took = Date.now() - started;
   assert.ok(took >= 5500 && took < 9000, `took ${took} ms`);
+})));
+
+test('timeoutMs is lowered to 20 s under the hook timeout, 40000 at most, and to the default when the hook is not found', () => fresh(local({ timeoutMs: 90000 }), async () => {
+  for (const [timeout, used] of [[45, 25000], [60, 40000], [300, 40000], [undefined, 40000], ['soon', 7000]]) {
+    await withHookTimeout(timeout, async () => {
+      assert.match(await sessionNote(), new RegExp(`but ${used} is used`), `hook timeout ${timeout}`);
+    });
+  }
+  assert.match(await sessionNote(), /but 7000 is used/);
 }));
 
 test('allowed emails are not sent to the model; only the held ones are', () => fresh(local(), async () => {
