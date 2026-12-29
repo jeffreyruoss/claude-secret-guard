@@ -24,7 +24,7 @@ import { CONFIG_FILE, blankOut, dropRepeats, localModelConfig, recheckText, scre
 import { heldIn, logEvent } from './log.mjs';
 import {
   ALLOW_FILE, GMAIL_META_KEYS, GMAIL_URL_RE, HELD_DIR, ID_RE, PASSWORD_RE,
-  addToAllowList, allowedIds, emailRecords, forget, heldPage, readSmallFile, saveHeld,
+  addToAllowList, allowedIds, allowedSenders, emailRecords, forget, heldPage, readSmallFile, saveHeld, senderEntry,
 } from './held.mjs';
 
 const NAME = 'secret-guard';
@@ -68,8 +68,29 @@ const ALLOW_PROMPT_RE = /^\s*allow-email((?:[\s,]+[0-9A-Za-z_-]{6,64})+)[\s,]*$/
 // The line with an id in it (an id has a digit), in a shell command. Mentions of the phrase
 // alone (a grep, a commit message) pass.
 const RELEASE_RE = /allow-email[\s,'"]+(?=[0-9A-Za-z_-]*\d)[0-9A-Za-z_-]{6,64}/i;
-// A run this long is encoded data (base64 and the like) that the model can't read.
-const ENCODED_RE = /[A-Za-z0-9+/_-]{400,}/;
+// A run this long is encoded data (a newsletter's tracking link, base64 and the like). The model
+// gets what it decodes to when that is text, and for a link its start and a stand-in. The stand-in
+// has a digit, so "password: <run>" still counts as a value (VALUE_RE). A credential found in
+// either isn't in the email as written, so that email stays held. Any other run can't be judged,
+// and keeps the hold (UNREADABLE), except a line of dashes or the like.
+const UNREADABLE = '[unreadable-data-0]';
+const ENCODED_RE = /[A-Za-z0-9+/_-]{400,}={0,2}/g;
+function decoded(run, at, whole) {
+  const tries = [0, 1, 2, 3].map((i) => Buffer.from(run.slice(i), 'base64'));
+  if (/^[0-9a-f]+$/i.test(run)) tries.push(Buffer.from(run, 'hex'));
+  for (const bytes of tries) {
+    const text = bytes.toString('utf8');
+    const odd = (text.match(/[^\x20-\x7e\s]/g) || []).length;
+    if (odd < text.length * 0.1 || PASSWORD_RE.test(text)) return ` [encoded text: ${text}] `;
+  }
+  if (/^[-_+/=]+$/.test(run)) return run.slice(0, 40);
+  // In a link: "://" earlier in the same word.
+  const word = whole.slice(Math.max(0, at - 4000), at).split(/[\s<>"']/).pop();
+  return /https?:\/\//i.test(word) ? `${run.slice(0, 60)}[encoded-data-0]` : UNREADABLE;
+}
+const readable = (s) => {
+  try { return s.replace(ENCODED_RE, decoded); } catch { return UNREADABLE; } // a run of millions of characters
+};
 // The field name in front of an email body's first line, left out when lines are compared
 // (dropRepeats), so that line still matches its quoted copy in a reply.
 const BODY_LABEL = /^(?:plaintextBody|htmlBody|body|snippet|text|content): /;
@@ -82,25 +103,22 @@ const BODY_LABEL = /^(?:plaintextBody|htmlBody|body|snippet|text|content): /;
  *  For the optional local model: `textOf(id)` is all the text an id owns ("field: value"
  *  lines), `ids` lists every id
  *  that owns text, `groupOf(id)` is the conversation (thread) it belongs to, `free` is the
- *  text no id owns, and `encoded(id)` / `freeEncoded` say some of that text is encoded data
- *  the model can't read. */
+ *  text no id owns, and `sendersOf(id)` is who it is from. */
 function mentionOwners(texts) {
   const owners = new Set();
   const parts = new Map(); // id → [[field, text]]
   const urls = new Map();
   const groups = new Map(); // id → its thread's id
   const known = new Set(); // ids whose thread is known for sure
-  const encodedIds = new Set();
+  const senders = new Map(); // id → its sender field
   const free = [];
   let unowned = false;
-  let freeEncoded = false;
   for (const text of texts) {
     let root;
     try { root = JSON.parse(text); } catch { root = undefined; }
     if (!root || typeof root !== 'object') {
       if (PASSWORD_RE.test(text)) unowned = true;
       free.push(['', text]);
-      if (ENCODED_RE.test(text)) freeEncoded = true;
       continue;
     }
     const stack = [[root, null, '']];
@@ -115,7 +133,6 @@ function mentionOwners(texts) {
             if (!parts.has(owner)) parts.set(owner, []);
             parts.get(owner).push([key, node]);
           }
-          if (ENCODED_RE.test(node)) { if (owner) encodedIds.add(owner); else freeEncoded = true; }
         }
         if (PASSWORD_RE.test(node)) { if (owner) owners.add(owner); else unowned = true; }
       } else if (Array.isArray(node)) {
@@ -125,6 +142,9 @@ function mentionOwners(texts) {
         const own = node.messageId ?? node.id;
         const id = typeof own === 'string' && ID_RE.test(own) ? own : owner;
         if (id !== owner && !urls.has(id) && typeof node.viewUrl === 'string' && GMAIL_URL_RE.test(node.viewUrl)) urls.set(id, node.viewUrl);
+        // Two different senders under one id: neither counts.
+        const from = node.sender ?? node.from;
+        if (id && from !== undefined && typeof own === 'string') senders.set(id, senders.has(id) && senders.get(id) !== from ? null : from);
         // A message names its thread; a thread, or anything nested in one, belongs to it.
         // An object is a thread if it lists messages or sits in a "threads" list. A message with
         // no thread named anywhere is related to every thread (see gmailCheck).
@@ -140,13 +160,18 @@ function mentionOwners(texts) {
       }
     }
   }
-  const lines = (list) => list.map(([k, v]) => (k ? `${k}: ${v}` : v)).join('\n');
-  const textOf = (id) => lines(parts.get(id) || []);
+  const lines = (list) => list.map(([k, v]) => (k ? `${k}: ${readable(v)}` : readable(v))).join('\n');
+  const texted = new Map();
+  const textOf = (id) => {
+    if (!texted.has(id)) texted.set(id, lines(parts.get(id) || []));
+    return texted.get(id);
+  };
   const linkOf = (id) => urls.get(id) || `https://mail.google.com/mail/u/0/#all/${id}`;
   return {
     owners: [...owners], unowned, textOf, linkOf, ids: [...parts.keys()],
     groupOf: (id) => groups.get(id) || id, knownThread: (id) => known.has(id), free: () => lines(free),
-    encoded: (id) => encodedIds.has(id), freeEncoded,
+    // A thread's own fields (a snippet) count as from everyone in it.
+    sendersOf: (id) => (senders.has(id) ? [senders.get(id)] : [...senders].filter(([m]) => groups.get(m) === id).map(([, from]) => from)),
   };
 }
 
@@ -199,7 +224,15 @@ async function gmailCheck(input) {
   if (!texts.some((t) => PASSWORD_RE.test(t))) return null;
   const mentions = mentionOwners(texts);
   const { owners, unowned } = mentions;
+  // Let through by the user: the email itself, or everything from its sender.
   const allow = allowedIds();
+  const okSenders = allowedSenders();
+  if (okSenders.length) {
+    for (const id of mentions.ids) {
+      const from = mentions.sendersOf(id);
+      if (from.length && from.every((f) => senderEntry(f, okSenders))) allow.add(id);
+    }
+  }
   const held = owners.filter((id) => !allow.has(id));
   const tool = (input.tool_name || '').split('__').pop();
   // What the log records (log.mjs): ids, sizes, timings and reasons, never email text. The
@@ -214,7 +247,7 @@ async function gmailCheck(input) {
   // Optional second pass (off unless the user's config names a local model). A release
   // passes the whole result on, so the model reads every email in it that isn't allowed, plus
   // any text no email owns: a password can sit in another email ("sending it separately").
-  // When that is too long for the model, it reads only the held emails' conversations
+  // When that is too long for one read, it reads only the held emails' conversations
   // (threads), where such a password most often is; the other threads (a search) don't
   // mention a password, so each would pass on its own anyway. An email whose thread isn't
   // known for sure counts as part of the held threads. Lines repeated in quoted replies are
@@ -226,8 +259,8 @@ async function gmailCheck(input) {
   const joined = (m, ids) => dropRepeats([...ids.map((id) => m.textOf(id)), m.free()]
     .filter(Boolean).join('\n\n-----\n\n'), BODY_LABEL);
   const textFor = (m) => {
-    // Other threads with encoded data are left out: the model can't read them either way.
-    const all = joined(m, m.ids.filter((id) => !allow.has(id) && (inHeld(m, id) || !m.encoded(id))));
+    // Other threads with unreadable data are left out: the model can't read them either way.
+    const all = joined(m, m.ids.filter((id) => !allow.has(id) && (inHeld(m, id) || !m.textOf(id).includes(UNREADABLE))));
     return all.length <= cfg.maxChars ? all : joined(m, related(m));
   };
   let modelNote = cfg.warning ? ` ${NAME}: ${cfg.warning}.` : '';
@@ -235,7 +268,7 @@ async function gmailCheck(input) {
   let timedOut = false;
   if (!cfg.endpoint) entry.model = cfg.warning ? `off: ${cfg.warning}` : 'off';
   else if (unowned || !held.length) entry.model = 'not asked: part of the result is not tied to an email id';
-  else if (mentions.freeEncoded || related(mentions).some(mentions.encoded)) {
+  else if (mentions.free().includes(UNREADABLE) || related(mentions).some((id) => mentions.textOf(id).includes(UNREADABLE))) {
     entry.model = 'not asked: encoded data';
     reason = 'it has encoded data the local model can\'t read';
     modelNote = ` Kept held: ${reason}.`;
@@ -263,9 +296,13 @@ async function gmailCheck(input) {
       // what Claude would get. Any credential still there, or any doubt, keeps it held.
       const { n, all } = blankSlots(slots, r.values);
       const after = mentionOwners(slots.map(([o, k]) => o[k]));
+      // Also as the model reads it: a copy inside encoded text, or the rest of a link whose
+      // start was blanked out, isn't in the raw strings as the value.
+      const left = textFor(after);
       const check = !all ? { reason: 'a credential the local model named could not be blanked out' }
-        : after.unowned || stillThere(slots, r.values) ? { reason: 'a credential was still there after blanking out' }
-          : await timed('second read', () => recheckText(cfg, textFor(after), deadline));
+        : after.unowned || stillThere(slots, r.values) || left.includes(UNREADABLE) || r.values.some((v) => left.includes(v))
+          ? { reason: 'a credential was still there after blanking out' }
+          : await timed('second read', () => recheckText(cfg, left, deadline));
       if (check.cleared) {
         logEvent({ ...entry, outcome: 'blanked', blanked: n });
         forget(held); // the saved text still has the credential the model blanked out
@@ -286,7 +323,7 @@ async function gmailCheck(input) {
   // With a review page configured, the held emails are saved for it and the notice is one line
   // that points there; without one (or if saving fails), it carries links and the release line.
   const page = releasable ? heldPage() : null;
-  const saved = page && saveHeld(emailRecords(texts, held, mentions.linkOf), { session: input.session_id, cwd: input.cwd });
+  const saved = page && saveHeld(emailRecords(texts, held, mentions.linkOf, mentions.groupOf), { session: input.session_id, cwd: input.cwd });
   const pageLine = `${held.length} email${held.length > 1 ? 's' : ''} held, review at ${page}`;
   const links = held.map(mentions.linkOf).join(' ');
   const allowLine = `${ALLOW_CMD} ${held.join(' ')}`;
@@ -376,7 +413,7 @@ function guardBypass(tool, ti, cwd) {
   if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) {
     const target = ti.file_path || ti.notebook_path;
     if (typeof target !== 'string' || !target) return null;
-    if (target.includes('gmail-allow')) return 'files';
+    if (/gmail-allow|allowed-senders/.test(target)) return 'files';
     if (inHeld(target)) return 'files';
     const abs = path.resolve(cwd || '.', target.replace(/^~(?=\/)/, os.homedir()));
     let real = abs;
@@ -389,7 +426,7 @@ function guardBypass(tool, ti, cwd) {
   const c = ti.command;
   if (RELEASE_RE.test(c)) return 'release';
   if (namesHeldPage(c)) return 'page';
-  if (/gmail-allow|SECRET_GUARD_/.test(c) || [...files, HELD_DIR].some((f) => c.includes(f))) return 'files';
+  if (/gmail-allow|allowed-senders|SECRET_GUARD_/.test(c) || [...files, HELD_DIR].some((f) => c.includes(f))) return 'files';
   // The default folder, however the path is spelled (~/.config/…, cd ~/.config && cd …).
   if (/claude-secret-guard/.test(c) && /\.config|XDG_CONFIG/.test(c)) return 'files';
   // A stand-in "model" on the configured port could answer "no credential" to everything.

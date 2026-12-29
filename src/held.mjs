@@ -87,6 +87,31 @@ function writeAtomic(file, text) {
   fs.renameSync(tmp, file);
 }
 
+/** Senders whose emails are never held (a newsletter), one per line: an address, or @domain for
+ *  everyone there (not its subdomains). Next to the allow file, and protected like it. */
+const SENDERS_FILE = path.join(path.dirname(ALLOW_FILE), 'allowed-senders.txt');
+const ADDRESS_RE = /^[^\s@<>"',;:]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,8}$/;
+
+/** The one address in a sender field ("a@b.com" or "Name <a@b.com>"), or null when it isn't
+ *  clearly one (a display name can hold another address). */
+export function senderAddress(from) {
+  if (typeof from !== 'string' || from.length > 500) return null;
+  const s = from.trim().toLowerCase();
+  if (ADDRESS_RE.test(s)) return s;
+  const m = /^[^<>@,;]*<([^<>\s]+)>$/.exec(s);
+  return m && ADDRESS_RE.test(m[1]) ? m[1] : null;
+}
+
+export function allowedSenders() {
+  return (readSmallFile(SENDERS_FILE)?.text || '').split('\n').map((l) => l.trim().toLowerCase()).filter(Boolean);
+}
+
+/** The allowed-senders entry that covers a sender field, or null. */
+export function senderEntry(from, senders = allowedSenders()) {
+  const address = senderAddress(from);
+  return (address && senders.find((e) => e === address || (e.startsWith('@') && address.endsWith(e)))) || null;
+}
+
 // --- Saved emails -----------------------------------------------------------------------
 
 const storeFile = (id) => path.join(HELD_DIR, `${id}.json`);
@@ -96,7 +121,7 @@ const storeFile = (id) => path.join(HELD_DIR, `${id}.json`);
  *  lines), and its link. Ownership works as in hook.mjs (mentionOwners): an object with an id
  *  owns its own fields, not those of a message nested in it. A thread with no headers of its
  *  own borrows its first message's. */
-export function emailRecords(texts, ids, linkOf) {
+export function emailRecords(texts, ids, linkOf, threadOf = (id) => id) {
   const fieldsOf = new Map(); // id → [[field, value]]
   const firstChild = new Map();
   const add = (id, k, v) => { if (!fieldsOf.has(id)) fieldsOf.set(id, []); fieldsOf.get(id).push([k, v]); };
@@ -112,17 +137,19 @@ export function emailRecords(texts, ids, linkOf) {
       else if (Array.isArray(node)) { for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], owner, field]); }
       else if (node && typeof node === 'object') {
         const own = node.messageId ?? node.id;
-        const id = typeof own === 'string' && ID_RE.test(own) ? own : owner;
+        const named = typeof own === 'string' && ID_RE.test(own);
+        const id = named ? own : owner;
         const starts = id !== owner;
         if (starts && owner && !firstChild.has(owner)) firstChild.set(owner, id);
         if (starts && !fieldsOf.has(id)) fieldsOf.set(id, []);
+        // A thread's first message has the thread's own id: its fields still count as its own.
         const entries = Object.entries(node);
-        for (let i = entries.length - 1; i >= 0; i--) stack.push([entries[i][1], id, starts || !field ? entries[i][0] : field]);
+        for (let i = entries.length - 1; i >= 0; i--) stack.push([entries[i][1], id, named || !field ? entries[i][0] : field]);
       }
     }
   }
   const pick = (fields, re, sep) => {
-    const v = fields.filter(([k]) => re.test(k)).map(([, x]) => x.trim()).filter(Boolean);
+    const v = [...new Set(fields.filter(([k]) => re.test(k)).map(([, x]) => x.trim()).filter(Boolean))];
     return v.length ? v.join(sep).slice(0, 2000) : '';
   };
   const headersOf = (id) => {
@@ -142,7 +169,9 @@ export function emailRecords(texts, ids, linkOf) {
     const headers = {};
     for (const k of Object.keys(own)) headers[k] = own[k] || child[k] || '';
     const text = fieldsOf.get(id).filter(([k]) => !GMAIL_META_KEYS.has(k)).map(([k, v]) => (k ? `${k}: ${v}` : v)).join('\n');
-    return { id, link: linkOf(id), ...headers, text: text.slice(0, MAX_TEXT), truncated: text.length > MAX_TEXT };
+    // Its sender is only its first message's, so it can't be allowed by sender.
+    const borrowed = !own.from && !!headers.from;
+    return { id, thread: threadOf(id), link: linkOf(id), ...headers, ...(borrowed && { borrowed }), text: text.slice(0, MAX_TEXT), truncated: text.length > MAX_TEXT };
   });
 }
 
@@ -174,7 +203,7 @@ export function forget(ids) {
       if (!r) { fs.rmSync(file, { force: true }); continue; }
       const { mtime } = fs.statSync(file);
       const subject = r.subject && !PASSWORD_RE.test(r.subject) ? r.subject : '';
-      const kept = { v: 1, saved: r.saved, session: r.session, cwd: r.cwd, id: r.id, link: r.link, from: r.from, date: r.date, subject };
+      const kept = { v: 1, saved: r.saved, session: r.session, cwd: r.cwd, id: r.id, thread: r.thread, link: r.link, from: r.from, borrowed: r.borrowed, date: r.date, subject };
       try { writeAtomic(file, JSON.stringify(kept)); fs.utimesSync(file, mtime, mtime); } catch { fs.rmSync(file, { force: true }); }
     } catch { /* can't touch it: the 14-day expiry still deletes it */ }
   }
@@ -282,6 +311,7 @@ export function listHeld(now = Date.now()) {
     if (!list.some((e) => e.outcome === 'held')) list.unshift({ time: r.saved, outcome: 'held', session: r.session, cwd: r.cwd });
   }
   const allow = allowedIds();
+  const senders = allowedSenders();
   const items = [];
   for (const [id, list] of byId) {
     const holds = list.filter((e) => e.outcome === 'held');
@@ -296,10 +326,16 @@ export function listHeld(now = Date.now()) {
     if (allow.has(id)) status = 'released';
     else if (status === 'released') status = 'held'; // taken off the allow file by hand
     const s = stored.get(id);
+    const own = s && !s.borrowed;
+    const bySender = own ? senderEntry(s.from, senders) : null;
+    if (bySender) status = 'released';
     const last = holds[holds.length - 1];
     items.push({
       id,
       status,
+      thread: typeof s?.thread === 'string' && ID_RE.test(s.thread) ? s.thread : null,
+      sender: own ? senderAddress(s.from) : null,
+      bySender,
       link: typeof s?.link === 'string' && GMAIL_URL_RE.test(s.link) ? s.link : `https://mail.google.com/mail/u/0/#all/${id}`,
       email: s ? { subject: s.subject, from: s.from, to: s.to, cc: s.cc, date: s.date, text: s.text, truncated: s.truncated } : null,
       triggers: s?.text ? triggers(s.text) : null,
@@ -318,7 +354,7 @@ export function listHeld(now = Date.now()) {
   // with no saved text was held before that (or its text expired): it's listed, but not counted.
   const saving = !!heldPage();
   const pending = items.filter((i) => i.status === 'held' && (!saving || i.email?.text)).length;
-  return { items, pending, saving, storeError: saving ? storeError() : null, keepDays: KEEP_DAYS, log: LOG_FILE !== 'off' };
+  return { items, pending, senders, saving, storeError: saving ? storeError() : null, keepDays: KEEP_DAYS, log: LOG_FILE !== 'off' };
 }
 
 /** Why held emails can't be saved, or null. saveHeld fails quietly (the notice falls back to
@@ -354,6 +390,27 @@ export function release(id) {
   addToAllowList([id]);
   forget([id]);
   logEvent({ tool: 'held-page', held: [], allowed: [id], outcome: 'released' });
+}
+
+/** The page's "Always allow" button: the sender of a held (or let through) email is never held
+ *  again, by address or by whole domain. */
+export function allowSender(id, scope) {
+  const { sender } = heldItem(id, ['held', 'dismissed', 'released', 'passed']);
+  if (!sender) throw new NotHeld("that email's sender isn't known");
+  const entry = scope === 'domain' ? sender.slice(sender.lastIndexOf('@')) : sender;
+  const have = allowedSenders();
+  if (!have.includes(entry)) {
+    fs.mkdirSync(path.dirname(SENDERS_FILE), { recursive: true });
+    writeAtomic(SENDERS_FILE, [...have, entry].join('\n') + '\n');
+  }
+  forget(listHeld().items.filter((i) => i.bySender === entry).map((i) => i.id));
+}
+
+/** Takes an entry off the allowed senders. */
+export function removeSender(entry) {
+  const have = allowedSenders();
+  if (!have.includes(entry)) throw new NotHeld('that sender is not on the list');
+  writeAtomic(SENDERS_FILE, have.filter((e) => e !== entry).map((e) => e + '\n').join(''));
 }
 
 /** Undo: takes a released email off the allow list, so the next read holds it again. */

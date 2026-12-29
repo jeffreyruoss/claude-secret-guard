@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { clearedTexts } from './cleared.mjs';
 import { placeholder } from './detect.mjs';
 
 export const CONFIG_FILE = process.env.SECRET_GUARD_CONFIG
@@ -24,29 +25,35 @@ export const MARK = placeholder('credential');
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 // Claude Code kills the hook at its `timeout` in settings.json, and a killed hook lets the
 // output through untouched. After the model, the normal scan still runs (gitleaks: up to 3 s,
-// plus a 3 s retry). Both reads share one deadline. The default fits a 15 s hook timeout; a
-// longer `timeoutMs` is used only as far as the hook's own timeout, less a margin, allows.
-const DEFAULT_TIMEOUT_MS = 7000;
+// plus a 3 s retry). All reads share one deadline: as long as the hook's own timeout, less a
+// margin, allows, unless `timeoutMs` asks for less. MIN is what fits a 15 s hook timeout.
+const MIN_TIMEOUT_MS = 7000;
 const MAX_TIMEOUT_MS = 40000;
 const HOOK_MARGIN_MS = 20000;
 const HOOK_DEFAULT_TIMEOUT_S = 600; // Claude Code's, for a command hook that sets none
 // ~1.5k tokens, so the text fits a 4096-token context (Ollama's and LM Studio's usual
 // default) whole. Servers cut text that doesn't fit, often without an error, and the model
-// can't flag what it never saw. `maxChars` raises it for a server with a bigger context.
+// can't flag what it never saw. Longer text is read in parts of this size, each starting with
+// the end of the one before, so a label and its value are seen together. `maxChars` raises it
+// for a server with a bigger context.
 const DEFAULT_MAX_CHARS = 6000;
 const MAX_MAX_CHARS = 20000;
+const MAX_PARTS = 8;
+const OVERLAP_CHARS = 500;
 // A credential shorter than this can't be blanked out safely (it would match everywhere).
 const MIN_VALUE_CHARS = 3;
-const MAX_VALUES = 12;
+const MAX_VALUES = 12; // in one read
+const MAX_ALL_VALUES = 40; // in a whole result
 
 // A value after "password:", "password for the portal:", "password is", "PIN =", "login -"
 // and the like, holding a digit or a symbol (group 1, with the rest of its line, in case the
 // value has spaces in it). Such a value is blanked out whatever the model says, so text in an
-// email can't talk the model into passing the plainest cases on; a line too long to blank out
-// whole keeps the hold.
+// email can't talk the model into passing the plainest cases on. Only the first ~120
+// characters of a longer line are; the model reads the rest.
+// The words in between stay in one sentence ("three password managers. 1Password is $7.99" gives
+// no value), and a link counts only when it looks like one that signs you in.
 // Bounded on both sides so it stays linear on hostile input.
-export const VALUE_RE = /\b(?:pass(?:word|wd|code|phrase)?|pwd|pw|pin|log-?in|code)\b[^\n:=]{0,40}?(?:\b(?:is|be|was)\b|[:=]|\s-\s)\s*[:-]?\s*["'`]?(?=\S{0,64}?(?:\d|[!@#$%^&*+=?~]))(\S{4,}[^\n]{0,120})/i;
-const VALUE_RE_G = new RegExp(VALUE_RE.source, 'gi');
+export const VALUE_RE = /\b(?:pass(?:word|wd|code|phrase)?|pwd|pw|pin|log-?in|code)\b(?:[^\n:=.!?]|[.!?](?!\s)){0,40}?(?:\b(?:is|be|was)\b|:(?!\/\/(?!\S{0,300}?(?:token|key=|code=|reset|magic|otp|auth|sig|encoded-data)))|=|\s-\s)\s*(?:[:-]\s*)?["'`]?(?=\S{0,64}?(?:\d|[!@#$%^&*+=?~]))(\S{4,}[^\n]{0,120})/i;
 
 // The random tag comes last: everything before it is the same for every request, so the
 // server can keep it from the wake-up request and only has to read the emails.
@@ -108,8 +115,8 @@ function longestModelTimeout() {
     }
   }
   const ms = Math.min(...seconds) * 1000 - HOOK_MARGIN_MS;
-  if (!Number.isFinite(ms)) return DEFAULT_TIMEOUT_MS; // not found, or not a number
-  return Math.min(MAX_TIMEOUT_MS, Math.max(DEFAULT_TIMEOUT_MS, ms));
+  if (!Number.isFinite(ms)) return MIN_TIMEOUT_MS; // not found, or not a number
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, ms));
 }
 
 /** The user's local-model settings: { endpoint, model, timeoutMs, maxChars } (with a `note`
@@ -131,8 +138,8 @@ export function localModelConfig() {
     return { warning: 'localModel.url must be on this machine (127.0.0.1, localhost or [::1]), so the local model check is off' };
   }
   const num = (v, min, max, dflt) => (Number.isFinite(Number(v)) && v >= min && v <= max ? Number(v) : dflt);
-  const asked = num(cfg.timeoutMs, 100, Infinity, DEFAULT_TIMEOUT_MS);
-  const longest = asked > DEFAULT_TIMEOUT_MS ? longestModelTimeout() : DEFAULT_TIMEOUT_MS;
+  const longest = longestModelTimeout();
+  const asked = num(cfg.timeoutMs, 100, Infinity, longest);
   return {
     ...(asked > longest && {
       note: `localModel.timeoutMs is ${asked}, but ${longest} is used: the most is ${MAX_TIMEOUT_MS}, and this ` +
@@ -159,7 +166,7 @@ async function ask(cfg, text, signal, prompt) {
     body: JSON.stringify({
       model: cfg.model,
       temperature: 0,
-      max_tokens: 300,
+      max_tokens: 800, // 12 long values fit; a cut-off answer is not JSON, and keeps the hold
       messages: [
         { role: 'system', content: prompt(tag) },
         { role: 'user', content: `<${tag}>\n${text}\n</${tag}>` },
@@ -196,41 +203,91 @@ async function ask(cfg, text, signal, prompt) {
 const failReason = (e) => (e?.name === 'TimeoutError' || e?.name === 'AbortError'
   ? 'the local model timed out' : 'the local model was not reachable');
 
-/** First read of the text of every email in a held result (one request, so a password split
- *  across emails is judged as a whole). Returns { cleared: true }, { values: [...] } (the
- *  credentials to blank out, longest first) or { reason } (keep it held). */
+/** The text in parts of at most `max` characters, cut at line ends (or at a space, in a line
+ *  longer than a part), or null when that takes more than MAX_PARTS. Each part starts at least
+ *  OVERLAP_CHARS back in the one before, so a label at its end is seen with what follows. Only
+ *  the end of each part is searched for a place to cut, so this stays fast on any input. */
+export function inParts(text, max) {
+  if (text.length <= max) return [text];
+  const overlap = Math.min(OVERLAP_CHARS, Math.floor(max / 8));
+  // The last place at or before `end` to start a new piece, looking back `room` at most.
+  const cutBefore = (end, room) => {
+    const window = text.slice(end - room, end);
+    const at = Math.max(window.lastIndexOf('\n'), -1) + 1 || window.lastIndexOf(' ') + 1;
+    return at ? end - room + at : end;
+  };
+  const parts = [];
+  for (let at = 0; ;) {
+    if (parts.length === MAX_PARTS) return null;
+    if (text.length - at <= max) { parts.push(text.slice(at)); return parts; }
+    const end = cutBefore(at + max, Math.floor(max / 4));
+    parts.push(text.slice(at, end));
+    at = cutBefore(end - overlap, overlap); // moves on by at least half a part
+  }
+}
+
+/** First read of the text of every email in a held result, so a password split across emails
+ *  is judged as a whole (long text goes in parts). Returns { cleared: true }, { values: [...] }
+ *  (the credentials to blank out, longest first) or { reason } (keep it held). */
 export async function screenText(cfg, text, signal) {
   // Length first: VALUE_RE is linear, but there's no point running it on text that stays held.
-  if (text.length > cfg.maxChars) return { reason: 'too long for the local model' };
-  const matches = [...text.matchAll(VALUE_RE_G)];
-  if (matches.some((m) => { const next = text[m.index + m[0].length]; return next !== undefined && next !== '\n'; })) {
-    return { reason: 'a line after "password:" or similar is too long to blank out' };
+  const parts = inParts(text, cfg.maxChars);
+  if (!parts) return { reason: 'too long for the local model' };
+  // The rest of the line (up to a whole word, if it is a long one), and its first word on its
+  // own, so other copies of it go too.
+  // Each search starts at the last value, not after its line: that can hold a second label.
+  const matches = [];
+  const re = new RegExp(VALUE_RE.source, 'gi');
+  for (let m; (m = re.exec(text));) {
+    matches.push(m);
+    if (matches.length > MAX_ALL_VALUES) return { reason: 'too many credentials to blank out' };
+    re.lastIndex = m.index + m[0].length - m[1].length;
   }
-  // The rest of the line, and its first word on its own, so other copies of it go too.
-  const ruled = matches.flatMap((m) => [m[1], m[1].split(/\s/)[0]]);
-  let r;
-  try { r = await ask(cfg, text, signal, firstRead); } catch (e) { return { reason: failReason(e) }; }
-  if (!r) return { reason: 'the local model did not give a clear answer' };
-  // A credential it found but didn't name can't be blanked out, whatever the rule found.
-  if (r.contains && !r.values.length) return { reason: 'the local model found a credential but did not say which text it is' };
-  // Anything it names counts, even with a "no".
-  if (!r.contains && !r.values.length && !ruled.length) return { cleared: true };
-  const values = [...new Set([...ruled, ...r.values.map((v) => v.trim())])].filter((v) => v.length);
-  if (values.length > MAX_VALUES) return { reason: 'too many credentials to blank out' };
+  const ruled = matches.flatMap((m) => {
+    const next = text[m.index + m[0].length];
+    const cut = next !== undefined && /\S/.test(next) && /\s/.test(m[1]);
+    // A link with encoded data later on the line isn't part of the value (and couldn't be found).
+    const rest = (cut ? m[1].replace(/\s+\S*$/, '') : m[1]).split(/\s\S*\[encoded-data/)[0];
+    return [rest.trimEnd(), m[1].split(/\s/)[0]];
+  });
+  // Exactly what was sent before and cleared, by this model with these instructions.
+  const cleared = clearedTexts([cfg.model, firstRead('')]);
+  const named = [];
+  for (const part of parts) {
+    if (cleared.has(part)) continue;
+    let r;
+    try { r = await ask(cfg, part, signal, firstRead); } catch (e) { return { reason: failReason(e) }; }
+    if (!r) return { reason: 'the local model did not give a clear answer' };
+    // A credential it found but didn't name can't be blanked out, whatever the rule found.
+    if (r.contains && !r.values.length) return { reason: 'the local model found a credential but did not say which text it is' };
+    // Only the model's reading is remembered: the rule above runs on every read.
+    if (!r.contains && !r.values.length) cleared.add(part);
+    // Anything it names counts, even with a "no".
+    named.push(...r.values);
+  }
+  if (!named.length && !ruled.length) return { cleared: true };
+  const values = [...new Set([...ruled, ...named.map((v) => v.trim())])].filter((v) => v.length);
+  if (values.length > MAX_ALL_VALUES) return { reason: 'too many credentials to blank out' };
   if (values.some((v) => v.length < MIN_VALUE_CHARS)) return { reason: 'a credential was too short to blank out safely' };
   if (values.some((v) => !text.includes(v))) return { reason: 'the local model named a credential that is not in the text as written' };
   return { values: values.sort((a, b) => b.length - a.length) };
 }
 
-/** Second read, after blanking out: { cleared: true } only when nothing is left. */
+/** Second read, after blanking out: { cleared: true } only when nothing is left. Only the
+ *  parts with something blanked out are read; the first read found nothing in the others. */
 export async function recheckText(cfg, text, signal) {
-  // Blanking out makes the text longer; a server would cut what doesn't fit.
-  if (text.length > cfg.maxChars) return { reason: 'too long for the local model after blanking out' };
   if (VALUE_RE.test(text)) return { reason: 'a value still follows "password:" or similar after blanking out' };
-  let r;
-  try { r = await ask(cfg, text, signal, secondRead); } catch (e) { return { reason: failReason(e) }; }
-  if (!r) return { reason: 'the local model did not give a clear answer on the second read' };
-  if (r.contains || r.values.length) return { reason: 'the local model still found a credential after blanking out' };
+  const parts = inParts(text, cfg.maxChars);
+  if (!parts) return { reason: 'too long for the local model after blanking out' };
+  const cleared = clearedTexts([cfg.model, secondRead('')]);
+  for (const part of parts) {
+    if (!part.includes(MARK) || cleared.has(part)) continue;
+    let r;
+    try { r = await ask(cfg, part, signal, secondRead); } catch (e) { return { reason: failReason(e) }; }
+    if (!r) return { reason: 'the local model did not give a clear answer on the second read' };
+    if (r.contains || r.values.length) return { reason: 'the local model still found a credential after blanking out' };
+    cleared.add(part);
+  }
   return { cleared: true };
 }
 

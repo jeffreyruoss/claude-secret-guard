@@ -126,13 +126,18 @@ sets another path; you can also edit it by hand) and tells Claude to make the re
   workaround (a script that builds the line or the file path, or a forged line in the
   Gmail log, which Claude can write). Claude is also told not to open a held email another
   way, but a browser read of mail.google.com isn't checked.
+- Senders you never want held (a newsletter) go in `allowed-senders.txt`, next to the allow
+  file, one per line: an address, or `@news.example.com` for everyone at that domain (not its
+  subdomains). Edit it by hand or from a review page (below); like the allow file, the `pre` hook
+  denies Claude writing it. Those emails still go through normal scanning. A sender line can be
+  forged, so use it for bulk mail, not for people who might send you a password.
 - "Passcode:" (meeting invites) and "credentials" (security alerts) don't trigger it. Over
   ~2,300 past Gmail reads, about 12% would have been held.
 
 **Optional: a review page for held emails.** Links in a chat notice are easy to miss (with
 Claude Code's focus mode on, tool output isn't shown at all). If you run a local page that
 lists held emails (the guard doesn't ship one; `src/held.mjs` has what a page needs:
-`listHeld`, `release`, `undoRelease`, `dismiss`, `restore`), name it in the config file (see
+`listHeld`, `release`, `undoRelease`, `dismiss`, `restore`, `allowSender`, `removeSender`), name it in the config file (see
 the local model below for where that is):
 
 ```json
@@ -220,19 +225,20 @@ more.
   (`127.0.0.1`, `localhost` or `[::1]`), or the check stays off with a warning, so email text
   never leaves the machine. Optional settings:
   - `model`: Ollama and LM Studio need the model's name.
-  - `maxChars` (default 6000, at most 20000): results with more text than this stay held.
+  - `maxChars` (default 6000, at most 20000): how much text the model gets at a time. Longer text
+    is read in parts of this size (at most 8, so ~45,000 characters; more stays held), each
+    starting with the last lines of the one before.
     6000 characters fit a 4096-token context, Ollama's and LM Studio's usual default. Those
     servers cut text that doesn't fit, often without an error, and the model can't flag a
     password it never saw. Raise it only if your server's context is bigger (llama-server
     `--ctx-size`, Ollama `OLLAMA_CONTEXT_LENGTH`), at about 3 characters per token.
-  - `timeoutMs` (default 7000, at most 40000), for both reads together. 7 s is enough for short
-    emails only: a 12B on an M4 Pro took 5–8 s for one read of 2,000–6,000 characters, and
-    twice that when it found a credential. To raise it, first raise the `PostToolUse` hook's
-    `timeout` in `settings.json` to at least 20 s more than this (60 for 40000). A hook that
-    Claude Code stops lets the output through untouched, and the normal scan still has to run
-    after the model, so the guard reads that `timeout` (in your settings and the project's),
-    uses no more than it allows, and says so at session start when it lowers yours. A hook it
-    can't find there counts as a 15 s one.
+  - `timeoutMs`: a lower limit for all the model's reads of one result together. Without it they
+    get 20 s less than the `PostToolUse` hook's `timeout` in `settings.json`, at most 40 s (so set
+    that `timeout` to 60). With the 15 s of the install block above they get 7 s, enough only for
+    short emails and a model that is already loaded. A hook that Claude Code stops lets the
+    output through untouched, and the normal scan still has to run after the model, so the guard
+    reads that `timeout` (in your settings and the project's) and never uses more than it allows.
+    A hook it can't find there counts as a 15 s one.
 - The model reads the text of every email in the result that isn't on the allow list, in one
   request, so a password sent in a separate email ("sending it next") is judged with the email
   that mentions it, and a credential found in one email is blanked out wherever it appears.
@@ -240,21 +246,27 @@ more.
   (plus any email whose thread isn't known): the other threads don't mention a password, so
   each would pass on its own anyway. A long line repeated in a quoted reply is sent once
   (short lines, lines that mention a password, PIN, login or code, and the line after one are
-  always kept). On 252 past reads, 73% of what reaches the model fits in 6000 characters, up
-  from 50%.
+  always kept).
+- Text the model cleared is remembered for 30 days (a SHA-256 of it, in `cleared.txt` next to the
+  config; never the text) and not read again, so the same search with the same emails costs nothing the
+  second time, and a read that timed out goes on where it stopped when it is made again. A
+  thread with a new email in it is read again whole.
 - A value that follows "password:", "password for the portal:", "password is", "will be",
   "login -", "PIN =" and the like (a value with a digit or symbol) is always blanked out to
-  the end of its line, and its first word wherever else it appears, whatever the model says.
-  A line too long to blank out whole (over ~120 characters) keeps the hold. So does a mention
-  that isn't tied to an email id, and a result with encoded data (base64 and the like) the
-  model can't read.
+  the end of its line (of a long line, the first ~120 characters), and its first word wherever
+  else it appears, whatever the model says. A mention that isn't tied to an email id keeps the
+  hold.
+- Long encoded data (400 characters or more) is shown to the model decoded when it holds text.
+  In a link (a newsletter's tracking link) the model sees the link's start and a stand-in for the
+  rest. Anywhere else it can't be judged, so it keeps the hold. A credential the model finds in
+  decoded text or in such a link can't be blanked out, so that keeps the hold too.
 - Text in the result that belongs to no email (a search summary) is read by the model too,
   since it is passed on with the rest.
 - Each credential is blanked out inside every JSON string (so a quote or line break can't
   hide it behind JSON escaping), and also where it appears HTML-escaped or URL-encoded.
   Gmail's own ids and dates are left alone. Anything the model names counts, even next to a
   "no"; a credential it finds but doesn't name, one shorter than 3 characters, or more than
-  12 in one result keep the hold.
+  12 in one read or 40 in a result keep the hold.
 - The email text is wrapped in a random tag, new for every request, so text in an email can't
   close the block and pose as instructions.
 - The user sees which emails the model passed on or blanked credentials out of, or why it

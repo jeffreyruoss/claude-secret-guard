@@ -33,7 +33,7 @@ const post = (resp, session = 's1') => run('post', {
 const pre = (tool_name, tool_input, env) => run('pre', { hook_event_name: 'PreToolUse', tool_name, tool_input, cwd: DIR }, env);
 const denied = (r) => r.json?.hookSpecificOutput?.permissionDecision === 'deny';
 const reset = () => {
-  for (const f of ['allow.txt', 'gmail.jsonl', 'gmail.jsonl.1']) fs.rmSync(path.join(DIR, f), { force: true });
+  for (const f of ['allow.txt', 'allowed-senders.txt', 'gmail.jsonl', 'gmail.jsonl.1']) fs.rmSync(path.join(DIR, f), { force: true });
   fs.rmSync(HELD, { recursive: true, force: true });
 };
 
@@ -101,6 +101,18 @@ test('held: a thread with no headers of its own borrows its first message\'s', (
   assert.equal(recs[0].date, new Date(1797000000000).toISOString());
   assert.equal(recs[0].text, 'snippet: your password', 'a thread\'s text is its own fields only');
   assert.equal(recs[0].link, `link-${T}`);
+});
+
+test('held: a thread\'s first message, which has the thread\'s id, keeps its subject and sender', () => {
+  reset();
+  const msg = JSON.parse(news(M, 'daily@news.example.com'));
+  post(JSON.stringify({ id: M, messageCount: 2, messages: [msg, { ...msg, id: M2, sender: 'jeff@example.org', subject: 'Re: Daily' }] }));
+  const items = Object.fromEntries(held.listHeld().items.map((i) => [i.id, i]));
+  assert.deepEqual([items[M].email.subject, items[M].sender], ['Daily', 'daily@news.example.com']);
+  assert.deepEqual([items[M2].email.subject, items[M2].sender], ['Re: Daily', 'jeff@example.org']);
+  assert.match(items[M].email.text, /^plaintextBody: /m);
+  held.allowSender(M, 'domain');
+  assert.ok(!post(JSON.stringify({ id: M, messages: [msg] })).raw.includes('held'));
 });
 
 test('held: the trigger words and the lines that have them', () => {
@@ -289,4 +301,67 @@ test('held: a hold that cannot be released by id is left off the page', () => {
   assert.ok(!fs.existsSync(savedFile(M)), 'nothing saved');
   assert.deepEqual(held.listHeld().items, []);
   assert.equal(held.listHeld().pending, 0);
+});
+
+const news = (id, sender, body = 'Tip: change your password often.') => JSON.stringify({ id, threadId: id, subject: 'Daily', sender, plaintextBody: body });
+
+test('held: "Always allow" lets every email from a sender or its domain through, and can be taken back', () => {
+  reset();
+  assert.ok(post(news(M, 'daily@news.example.com')).raw.includes('held'));
+  post(news(M2, 'Daily <sunday@news.example.com>'));
+  held.allowSender(M, 'address');
+  assert.deepEqual(held.allowedSenders(), ['daily@news.example.com']);
+  let items = Object.fromEntries(held.listHeld().items.map((i) => [i.id, i]));
+  assert.deepEqual([items[M].status, items[M].bySender, items[M2].status], ['released', 'daily@news.example.com', 'held']);
+  held.allowSender(M, 'domain');
+  items = Object.fromEntries(held.listHeld().items.map((i) => [i.id, i]));
+  assert.equal(items[M2].status, 'released');
+  assert.equal(JSON.parse(fs.readFileSync(savedFile(M2), 'utf8')).text, undefined, 'its saved text is deleted');
+  assert.ok(!post(news('19b1b2c3d4e5f6d1', 'science@news.example.com')).raw.includes('held'));
+  held.removeSender('daily@news.example.com');
+  held.removeSender('@news.example.com');
+  assert.ok(post(news('19b1b2c3d4e5f6d1', 'science@news.example.com')).raw.includes('held'));
+  assert.throws(() => held.removeSender('@news.example.com'), held.NotHeld);
+});
+
+test('held: an allowed sender covers only its own address, not look-alikes or other emails in the result', () => {
+  reset();
+  post(news(M, 'daily@news.example.com'));
+  held.allowSender(M, 'domain');
+  for (const from of ['x@evil-news.example.com', 'x@sub.news.example.com', 'daily@news.example.com.evil.org', 'daily@news.example.com <x@evil.org>',
+    '<daily@news.example.com> <x@evil.org>', 'x@evil.org, daily@news.example.com', 'evil@bad.com, News <daily@news.example.com>', '"daily@news.example.com', undefined, ['daily@news.example.com']]) {
+    assert.ok(post(news(M2, from)).raw.includes('held'), String(from));
+  }
+  const mixed = JSON.stringify({ id: T, messages: [JSON.parse(news(M, 'daily@news.example.com')), { ...JSON.parse(news(M2, 'jeff@example.org')), threadId: T }] });
+  const r = post(mixed);
+  assert.ok(r.raw.includes('held'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(ENV.SECRET_GUARD_LOG, 'utf8').trim().split('\n').pop()).held, [M2]);
+});
+
+test('held: Claude cannot write the allowed senders', () => {
+  const file = path.join(DIR, 'allowed-senders.txt');
+  assert.ok(denied(pre('Write', { file_path: file, content: '@x.com' })));
+  assert.ok(denied(pre('Bash', { command: `echo @x.com >> ${file}` })));
+  assert.ok(denied(pre('Bash', { command: 'cd ..; echo @x.com >> allowed-senders.txt' })));
+});
+
+test('held: a saved email names its thread, so the page can group a conversation', () => {
+  reset();
+  post(thread());
+  assert.equal(held.listHeld().items[0].thread, T);
+  held.release(M);
+  assert.equal(held.listHeld().items[0].thread, T);
+});
+
+test('held: a thread snippet passes when everyone in the thread is an allowed sender, and is not offered for one', () => {
+  reset();
+  const search = (...from) => JSON.stringify({ threads: [{ id: T, snippet: 'change your password', messages: from.map((sender, i) => ({ id: [M, M2][i], threadId: T, subject: 'Daily', sender })) }] });
+  post(search('a@news.example.com'));
+  const item = held.listHeld().items[0];
+  assert.deepEqual([item.id, item.sender, item.email.from], [T, null, 'a@news.example.com']);
+  assert.throws(() => held.allowSender(T, 'domain'), held.NotHeld);
+  post(news(M, 'a@news.example.com'));
+  held.allowSender(M, 'domain');
+  assert.ok(!post(search('a@news.example.com', 'b@news.example.com')).raw.includes('held'));
+  assert.ok(post(search('a@news.example.com', 'jeff@example.org')).raw.includes('held'));
 });
